@@ -1,0 +1,520 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Colour ASCII</title>
+<style>
+  :root { --bg:#f4f4f7; --panel:#fff; --text:#1b1a22; --line:#c9c8d2; }
+  @media (prefers-color-scheme: dark) {
+    :root { color-scheme:dark; --bg:#121117; --panel:#1e1d26; --text:#ecebf2; --line:#44424f; }
+  }
+  body { margin:0; height:100vh; height:100dvh; display:flex; background:var(--bg); color:var(--text); font:14px system-ui,sans-serif; }
+  #stage { flex:1; position:relative; min-width:0; min-height:0; background:#000; }
+  #out { position:absolute; inset:0; width:100%; height:100%; touch-action:none; cursor:grab; }
+  #msg { position:absolute; top:8px; left:8px; margin:0; padding:4px 8px; border-radius:4px; background:#000b; color:#eee; pointer-events:none; }
+  aside { width:260px; overflow-y:auto; padding:14px; box-sizing:border-box; }
+  section { display:flex; flex-wrap:wrap; gap:8px; padding-bottom:14px; margin-bottom:14px; border-bottom:1px solid var(--line); }
+  .wide { width:100%; display:grid; grid-template-columns:1fr auto; gap:2px 8px; }
+  .wide input, .wide select { grid-column:1 / -1; width:100%; }
+  button, .btn, select { background:var(--panel); color:var(--text); border:1px solid var(--line); border-radius:6px; padding:8px 12px; font:inherit; cursor:pointer; }
+  input[type=file] { position:absolute; opacity:0; width:1px; }
+  .btn:focus-within { outline:2px solid; }
+  button:disabled { opacity:.45; cursor:default; }
+  @media (max-width:700px) { body { flex-direction:column; } aside { width:100%; height:45%; } }
+</style>
+</head>
+<body>
+<main id="stage">
+  <canvas id="out" hidden></canvas>
+  <p id="msg" role="status">Open or drop an image, or start the webcam.</p>
+</main>
+<aside>
+  <section>
+    <label class="btn"><span id="openlabel">Open image</span><input id="file" type="file" accept="image/*"></label>
+    <button id="cam">Start webcam</button>
+    <button id="switchcam">Use back camera</button>
+    <button id="freeze" disabled>Freeze</button>
+  </section>
+  <section>
+    <label class="wide">Detail <output id="colsv"></output><input id="cols" autocomplete="off" type="range" min="60" max="300" step="5" value="135"></label>
+    <label class="wide">Brightness <output id="boostv"></output><input id="boost" autocomplete="off" type="range" min="0.5" max="2.5" step="0.1" value="1.4"></label>
+    <label class="wide">Contrast <output id="contrastv"></output><input id="contrast" autocomplete="off" type="range" min="0.5" max="2" step="0.1" value="1"></label>
+    <label class="wide">Letters<select id="chars" autocomplete="off">
+      <option value="classic">Classic</option><option value="detailed">Detailed</option>
+      <option value="blocks">Blocks</option><option value="binary">Binary</option></select></label>
+    <label class="wide">Colour style<select id="colourstyle" autocomplete="off">
+      <option value="source">Original colour</option><option value="white">White</option>
+      <option value="matrix">Green Matrix</option></select></label>
+    <label><input id="auto" autocomplete="off" type="checkbox"> Auto</label>
+    <label><input id="edges" autocomplete="off" type="checkbox"> Edges</label>
+    <button id="reset">Reset</button>
+  </section>
+  <section>
+    <button id="zout" aria-label="Zoom out">−</button>
+    <button id="zin" aria-label="Zoom in">+</button>
+    <button id="fit">Fit</button> <output id="zoom"></output>
+    <button id="compare" disabled>Show original</button>
+    <button id="full">Full screen</button>
+  </section>
+  <section>
+    <button id="save" disabled>Save PNG</button>
+    <button id="savetxt" disabled>Save TXT</button>
+    <button id="copy" disabled>Copy ASCII</button>
+    <button id="record" disabled>Record ASCII</button>
+    <button id="refresh">Refresh</button>
+  </section>
+</aside>
+<script>
+const CW = 8, CH = 14, MAX_CELLS = 150000, EDGES = '|/-\\';
+const SETS = { classic: ' .:-=+*#%@', blocks: ' ░▒▓█', binary: ' 01',
+  detailed: ' .,:;i!lI?+_-~<>tfjrxnuvczXYUJCLQ0OZmwqpdbkhao*#MW&8%B@$' };
+const $ = id => document.getElementById(id);
+const makeCanvas = (w, h) => Object.assign(document.createElement('canvas'), { width: w, height: h });
+const out = $('out'), vctx = out.getContext('2d');          // what you see
+const art = makeCanvas(1, 1), ctx = art.getContext('2d');   // full picture at 100%
+const FONT = 'bold 13px Consolas, "DejaVu Sans Mono", Menlo, monospace';
+const video = Object.assign(document.createElement('video'), { muted: true, playsInline: true });
+let image = null, grid = null, stream = null, frame = 0;
+let fileName = 'image';
+let still = null, paused = false;
+let cameraFacing = 'user';
+let recorder = null, recordedChunks = [], recordingStream = null;
+
+// Each letter is drawn once per letter set, then copied.
+let atlas = null, atlasChars = '', comparing = false;
+function useAtlas(chars) {
+  if (chars === atlasChars) return;
+  atlasChars = chars;
+  atlas = makeCanvas(CW * chars.length, CH);
+  const a = atlas.getContext('2d');
+  a.font = FONT; a.textBaseline = 'top'; a.fillStyle = '#fff';
+  [...chars].forEach((c, i) => a.fillText(c, i * CW, 0));
+}
+
+function gridSize(w, h, cols) {
+  for (;;) {
+    const rows = Math.max(1, Math.floor(h * cols * CW / (w * CH) + 0.5));
+    if (cols * rows <= MAX_CELLS || cols === 1) return [cols, rows];
+    cols--;
+  }
+}
+
+// Halve repeatedly so every source pixel counts towards its cell.
+function shrink(src, sw, sh, cols, rows, mirror) {
+  const s = Math.min(1, Math.sqrt(16e6 / (sw * sh)));
+  let c = makeCanvas(Math.max(1, Math.round(sw * s)), Math.max(1, Math.round(sh * s)));
+  const g = c.getContext('2d');
+  g.fillStyle = '#000';                       // transparency becomes black
+  g.fillRect(0, 0, c.width, c.height);
+  if (mirror) { g.translate(c.width, 0); g.scale(-1, 1); }
+  g.drawImage(src, 0, 0, c.width, c.height);
+  const original = c;                         // for "Show original"
+  while (c.width > cols * 2 || c.height > rows * 2) {
+    const n = makeCanvas(c.width > cols * 2 ? Math.ceil(c.width / 2) : c.width,
+                         c.height > rows * 2 ? Math.ceil(c.height / 2) : c.height);
+    n.getContext('2d').drawImage(c, 0, 0, n.width, n.height);
+    c = n;
+  }
+  const small = makeCanvas(cols, rows), sg = small.getContext('2d', { willReadFrequently: true });
+  sg.imageSmoothingQuality = 'high';
+  sg.drawImage(c, 0, 0, cols, rows);
+  return { rgb: sg.getImageData(0, 0, cols, rows).data, original };
+}
+
+// The grid is the single source for everything drawn or saved.
+function makeGrid(src, sw, sh, mirror) {
+  const wanted = +$('cols').value;
+  const [cols, rows] = gridSize(sw, sh, wanted);
+  grid = { cols, rows, ...shrink(src, sw, sh, cols, rows, mirror),
+           name: mirror ? 'webcam' : fileName };
+  if (!mirror) $('msg').textContent = `${cols} × ${rows} letters` + (cols < wanted ? ' (detail lowered: picture too large)' : '');
+  draw();
+}
+
+function draw() {
+  if (!grid) return;
+  const { cols, rows, rgb } = grid, n = cols * rows;
+  const w = cols * CW, h = rows * CH, contrast = +$('contrast').value;
+  let boost = +$('boost').value, low = 0, range = 255;
+  const gray = new Float32Array(n);
+  for (let i = 0; i < n; i++) gray[i] = (299 * rgb[i * 4] + 587 * rgb[i * 4 + 1] + 114 * rgb[i * 4 + 2]) / 1000;
+  if ($('auto').checked) {          // stretch between the darkest and lightest 2%
+    const sorted = gray.slice().sort();
+    const a = sorted[Math.floor(0.02 * (n - 1))], b = sorted[Math.floor(0.98 * (n - 1))];
+    if (b - a >= 10) { low = a; range = b - a; }
+    boost *= 255 / Math.max(b, 100) / 1.4;
+  }
+  const g = gray.map(v => Math.min(255, Math.max(0, ((v - low) * 255 / range - 128) * contrast + 128)));
+  const set = SETS[$('chars').value], chars = set + EDGES, edges = $('edges').checked;
+  useAtlas(chars);
+  if (art.width !== w || art.height !== h) {
+    if (!view.fitted) {                       // keep the same spot at the centre
+      view.x = out.clientWidth / 2 - (out.clientWidth / 2 - view.x) / art.width * w;
+      view.y = out.clientHeight / 2 - (out.clientHeight / 2 - view.y) / art.height * h;
+    }
+    art.width = w; art.height = h;
+  }
+  const tint = makeCanvas(cols, rows), tg = tint.getContext('2d');
+  const colors = tg.createImageData(cols, rows);
+  Object.assign(grid, { letters: new Uint8Array(n), colors: colors.data, chars });
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.fillStyle = '#000';
+  ctx.fillRect(0, 0, w, h);
+  for (let i = 0; i < n; i++) {
+    const x = i % cols, y = (i - x) / cols, j = i * 4;
+    let k = Math.min(set.length - 1, Math.floor(g[i] * set.length / 256));
+    if (edges && x && y && x < cols - 1 && y < rows - 1) {    // outline strong edges
+      const a = g[i - cols - 1], b = g[i - cols], c = g[i - cols + 1], d = g[i - 1];
+      const f = g[i + 1], p = g[i + cols - 1], q = g[i + cols], r = g[i + cols + 1];
+      const gx = c + 2 * f + r - a - 2 * d - p, gy = p + 2 * q + r - a - 2 * b - c;
+      if (Math.hypot(gx, gy) > 220)
+        k = set.length + (Math.round(Math.atan2(gy / CH, gx / CW) / (Math.PI / 4)) + 4) % 4;
+    }
+    grid.letters[i] = k;
+    if (k) ctx.drawImage(atlas, k * CW, 0, CW, CH, x * CW, y * CH, CW, CH);
+    const colourStyle = $('colourstyle').value;
+    let red = rgb[j] * boost;
+    let green = rgb[j + 1] * boost;
+    let blue = rgb[j + 2] * boost;
+    if (colourStyle === 'white') {
+      red = green = blue = Math.max(196, g[i]);
+    } else if (colourStyle === 'matrix') {
+      red = 24;
+      green = Math.max(48, g[i] * 1.35);
+      blue = 40;
+    }
+    colors.data.set([red, green, blue, 255], j);
+  }
+  tg.putImageData(colors, 0, 0);
+  ctx.globalCompositeOperation = 'multiply';   // colour the white letters
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(tint, 0, 0, w, h);
+  out.hidden = false;
+  $('save').disabled = $('savetxt').disabled = $('copy').disabled = $('compare').disabled = false;
+  show();
+}
+
+// Zoom and drag
+const view = { x: 0, y: 0, s: 1, fitted: true };
+const fitScale = () => Math.min(out.clientWidth / art.width, out.clientHeight / art.height);
+const inside = (offset, size, room) =>
+  size <= room ? (room - size) / 2 : Math.min(0, Math.max(room - size, offset));
+
+function clamp() {
+  view.x = inside(view.x, art.width * view.s, out.clientWidth);
+  view.y = inside(view.y, art.height * view.s, out.clientHeight);
+}
+
+function show() {
+  if (!grid) return;
+  const dpr = devicePixelRatio || 1, vw = out.clientWidth, vh = out.clientHeight;
+  const pw = Math.round(vw * dpr), ph = Math.round(vh * dpr);
+  if (out.width !== pw || out.height !== ph) { out.width = pw; out.height = ph; }
+  if (view.fitted) view.s = fitScale();
+  clamp();
+  $('zoom').value = Math.round(view.s * 100) + '%';
+  vctx.setTransform(1, 0, 0, 1, 0, 0);
+  vctx.fillStyle = '#000';
+  vctx.fillRect(0, 0, pw, ph);
+  const k = view.s * dpr;
+  vctx.setTransform(k, 0, 0, k, view.x * dpr, view.y * dpr);
+  if (comparing) return vctx.drawImage(grid.original, 0, 0, art.width, art.height);
+  if (k <= 1) return vctx.drawImage(art, 0, 0);     // zoomed out: shrink the picture
+  // Zoomed in: draw only the visible letters as text, so they stay sharp.
+  const { cols, rows, letters, colors } = grid, cw = CW * view.s, ch = CH * view.s;
+  vctx.font = FONT;
+  vctx.textBaseline = 'top';
+  for (let y = Math.max(0, Math.floor(-view.y / ch)); y < Math.min(rows, Math.ceil((vh - view.y) / ch)); y++) {
+    for (let x = Math.max(0, Math.floor(-view.x / cw)); x < Math.min(cols, Math.ceil((vw - view.x) / cw)); x++) {
+      const n = y * cols + x;
+      if (!letters[n]) continue;
+      vctx.fillStyle = `rgb(${colors[n * 4]},${colors[n * 4 + 1]},${colors[n * 4 + 2]})`;
+      vctx.fillText(grid.chars[letters[n]], x * CW, y * CH);
+    }
+  }
+}
+
+let queued = false;
+function showSoon() {
+  if (queued) return;
+  queued = true;
+  requestAnimationFrame(() => { queued = false; show(); });
+}
+
+function zoomAt(px, py, factor) {
+  if (!grid) return;
+  const fit = fitScale(), s = Math.min(Math.max(8, fit), Math.max(fit, view.s * factor));
+  view.x = px - (px - view.x) / view.s * s;
+  view.y = py - (py - view.y) / view.s * s;
+  view.s = s;
+  view.fitted = s <= fit;
+  clamp();
+  showSoon();
+}
+const zoomCentre = f => zoomAt(out.clientWidth / 2, out.clientHeight / 2, f);
+function pan(dx, dy) { if (!grid) return; view.x += dx; view.y += dy; clamp(); showSoon(); }
+function fitView() { view.fitted = true; show(); }
+
+out.addEventListener('wheel', e => {
+  e.preventDefault();
+  zoomAt(e.offsetX, e.offsetY, Math.exp(-e.deltaY * (e.deltaMode ? 16 : 1) * 0.002));
+}, { passive: false });
+
+const fingers = new Map();
+out.onpointerdown = e => { out.setPointerCapture(e.pointerId); fingers.set(e.pointerId, [e.offsetX, e.offsetY]); };
+out.onpointerup = out.onpointercancel = e => fingers.delete(e.pointerId);
+out.onpointermove = e => {
+  const old = fingers.get(e.pointerId);
+  if (!old) return;
+  const now = [e.offsetX, e.offsetY];
+  fingers.set(e.pointerId, now);
+  const other = [...fingers].find(([id]) => id !== e.pointerId);
+  if (!other) return pan(now[0] - old[0], now[1] - old[1]);
+  const [ox, oy] = other[1];                       // pinch with two fingers
+  pan((now[0] - old[0]) / 2, (now[1] - old[1]) / 2);
+  zoomAt((now[0] + ox) / 2, (now[1] + oy) / 2,
+         Math.hypot(now[0] - ox, now[1] - oy) / (Math.hypot(old[0] - ox, old[1] - oy) || 1));
+};
+
+$('zin').onclick = () => zoomCentre(1.25);
+$('zout').onclick = () => zoomCentre(0.8);
+$('fit').onclick = fitView;
+onkeydown = e => {
+  if (['INPUT', 'SELECT'].includes(e.target.tagName) || e.ctrlKey || e.metaKey) return;
+  const act = { '+': () => zoomCentre(1.25), '=': () => zoomCentre(1.25), '-': () => zoomCentre(0.8), '0': fitView,
+    ArrowLeft: () => pan(60, 0), ArrowRight: () => pan(-60, 0), ArrowUp: () => pan(0, 60), ArrowDown: () => pan(0, -60) }[e.key];
+  if (act) { e.preventDefault(); act(); }
+};
+new ResizeObserver(showSoon).observe($('stage'));
+
+function convertImage() {
+  if (still) makeGrid(still, still.width, still.height, cameraFacing === 'user');
+  else if (!stream && image) makeGrid(image, image.naturalWidth, image.naturalHeight, false);
+}
+
+function loop() {
+  if (!stream) return;
+  if (video.videoWidth) makeGrid(video, video.videoWidth, video.videoHeight, cameraFacing === 'user');
+  frame = requestAnimationFrame(loop);
+}
+
+function grabFrame() {
+  if (!video.videoWidth) return;
+  still = makeCanvas(video.videoWidth, video.videoHeight);
+  still.getContext('2d').drawImage(video, 0, 0);
+}
+
+$('freeze').onclick = () => {
+  paused = !paused;
+  if (paused) { cancelAnimationFrame(frame); grabFrame(); convertImage(); }
+  else { still = null; loop(); }
+  $('freeze').textContent = paused ? 'Resume' : 'Freeze';
+};
+
+function stopCam() {
+  if (recorder && recorder.state !== 'inactive') recorder.stop();
+  if (!stream) return;
+  if (!paused) grabFrame();
+  paused = false;
+  still = null;
+  $('freeze').textContent = 'Freeze';
+  $('freeze').disabled = true;
+  $('record').disabled = true;
+  cancelAnimationFrame(frame);
+  stream.getTracks().forEach(t => t.stop());
+  stream = null;
+  video.srcObject = null;
+  $('cam').textContent = 'Start webcam';
+}
+
+async function startCamera() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    $('msg').textContent = 'Webcam requires a supported browser and a secure (HTTPS or localhost) page.';
+    return;
+  }
+  $('cam').disabled = true;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: cameraFacing }, width: { ideal: 1280 }, height: { ideal: 720 } },
+      audio: false
+    });
+    video.srcObject = stream;
+    await video.play();
+    $('cam').textContent = 'Stop webcam';
+    $('msg').textContent = '';
+    view.fitted = true;
+    still = null;
+    $('freeze').disabled = false;
+    $('record').disabled = false;
+    loop();
+  } catch (e) {
+    stream = null;
+    const denied = e && (e.name === 'NotAllowedError' || e.name === 'PermissionDeniedError');
+    $('msg').textContent = denied
+      ? 'Camera permission was denied. Allow camera access and try again.'
+      : 'Camera could not start. Check that it is connected and not used by another app.';
+  }
+  $('cam').disabled = false;
+}
+
+$('cam').onclick = () => stream ? stopCam() : startCamera();
+$('switchcam').onclick = async () => {
+  if ($('switchcam').disabled) return;
+  $('switchcam').disabled = true;
+  cameraFacing = cameraFacing === 'user' ? 'environment' : 'user';
+  $('switchcam').textContent = cameraFacing === 'user' ? 'Use back camera' : 'Use front camera';
+  if (stream) {
+    stopCam();
+    await startCamera();
+  }
+  $('switchcam').disabled = false;
+};
+function loadFile(f) {
+  if (!f) return;
+  const img = new Image(), url = URL.createObjectURL(f);
+  img.onload = () => {
+    stopCam();
+    still = null;
+    image = img;
+    $('openlabel').textContent = 'Change image';
+    fileName = f.name.replace(/\.[^.]+$/, '') || 'image';
+    view.fitted = true;
+    comparing = false;
+    $('compare').textContent = 'Show original';
+    convertImage();
+    URL.revokeObjectURL(url);
+  };
+  img.onerror = () => {
+    URL.revokeObjectURL(url);
+    $('msg').textContent = 'That file could not be read as an image.';
+  };
+  img.src = url;
+}
+
+$('file').onchange = e => { loadFile(e.target.files[0]); e.target.value = ''; };   // same file can be picked again
+$('refresh').onclick = () => location.reload();
+document.ondragover = e => e.preventDefault();
+document.ondrop = e => { e.preventDefault(); loadFile(e.dataTransfer.files[0]); };
+// Run at most once every 60 ms; the last slider value always gets drawn.
+function throttle(fn, ms) {
+  let last = 0, timer = null;
+  return () => {
+    if (timer) return;
+    timer = setTimeout(() => { timer = null; last = performance.now(); fn(); },
+                       Math.max(0, ms - (performance.now() - last)));
+  };
+}
+const redraw = throttle(draw, 60), reconvert = throttle(convertImage, 60);
+
+function showValues() {
+  $('colsv').value = $('cols').value;
+  $('boostv').value = (+$('boost').value).toFixed(1);
+  $('contrastv').value = (+$('contrast').value).toFixed(1);
+}
+$('cols').oninput = () => { showValues(); reconvert(); };
+$('boost').oninput = $('contrast').oninput = () => { showValues(); redraw(); };
+$('reset').onclick = () => {
+  for (const id of ['cols', 'boost', 'contrast']) $(id).value = $(id).defaultValue;
+  $('auto').checked = $('edges').checked = false;
+  $('chars').value = 'classic';
+  $('colourstyle').value = 'source';
+  showValues();
+  convertImage();
+  draw();
+};
+showValues();
+$('chars').onchange = $('colourstyle').onchange = $('auto').onchange = $('edges').onchange = () => draw();
+$('compare').onclick = () => {
+  comparing = !comparing;
+  $('compare').textContent = comparing ? 'Show ASCII' : 'Show original';
+  showSoon();
+};
+if ($('stage').requestFullscreen) $('full').onclick = () => $('stage').requestFullscreen();
+else $('full').hidden = true;
+
+// Save the whole picture at 100%, or the letters as plain text.
+function download(name, blob) {
+  const url = URL.createObjectURL(blob);
+  Object.assign(document.createElement('a'), { download: name, href: url }).click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+$('save').onclick = () => {
+  if (!grid) return;
+  const name = `${grid.name}_ascii.png`;
+  art.toBlob(blob => {
+    if (!blob) {
+      $('msg').textContent = 'The PNG could not be created.';
+      return;
+    }
+    download(name, blob);
+  }, 'image/png');
+};
+function asciiText() {
+  if (!grid) return '';
+  const { cols, rows, letters, chars } = grid;
+  let text = '';
+  for (let y = 0; y < rows; y++) {
+    text += Array.from(letters.subarray(y * cols, (y + 1) * cols), k => chars[k]).join('') + '\n';
+  }
+  return text;
+}
+
+$('savetxt').onclick = () => {
+  if (!grid) return;
+  download(`${grid.name}_ascii.txt`, new Blob([asciiText()], { type: 'text/plain;charset=utf-8' }));
+};
+
+$('copy').onclick = async () => {
+  const text = asciiText();
+  if (!text) return;
+  try {
+    if (!navigator.clipboard) throw new Error('Clipboard API unavailable');
+    await navigator.clipboard.writeText(text);
+  } catch (_) {
+    const area = document.createElement('textarea');
+    area.value = text;
+    area.style.position = 'fixed';
+    area.style.opacity = '0';
+    document.body.appendChild(area);
+    area.select();
+    document.execCommand('copy');
+    area.remove();
+  }
+  const button = $('copy');
+  button.textContent = 'Copied';
+  setTimeout(() => { button.textContent = 'Copy ASCII'; }, 1200);
+};
+
+$('record').onclick = () => {
+  if (!stream) return;
+  if (recorder && recorder.state !== 'inactive') {
+    recorder.stop();
+    return;
+  }
+  if (!out.captureStream || !window.MediaRecorder) {
+    $('msg').textContent = 'This browser cannot record canvas video.';
+    return;
+  }
+  recordingStream = out.captureStream(30);
+  const preferred = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'];
+  const mimeType = preferred.find(type => MediaRecorder.isTypeSupported(type)) || '';
+  recordedChunks = [];
+  recorder = new MediaRecorder(recordingStream, mimeType ? { mimeType } : undefined);
+  recorder.ondataavailable = event => { if (event.data.size) recordedChunks.push(event.data); };
+  recorder.onstop = () => {
+    if (recordedChunks.length) {
+      const type = recorder.mimeType || 'video/webm';
+      download('webcam_ascii.webm', new Blob(recordedChunks, { type }));
+    }
+    if (recordingStream) recordingStream.getTracks().forEach(track => track.stop());
+    recordingStream = null;
+    $('record').textContent = 'Record ASCII';
+  };
+  recorder.start(500);
+  $('record').textContent = 'Stop recording';
+  $('msg').textContent = 'Recording ASCII webcam video.';
+};
+</script>
+</body>
+</html>

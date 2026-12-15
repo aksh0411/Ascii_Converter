@@ -1,0 +1,391 @@
+"""ASCII art window. Open a picture or use the webcam.
+
+python app.py            or    python app.py photo.jpg
+"""
+import sys
+import tkinter as tk
+from pathlib import Path
+from tkinter import filedialog, messagebox
+
+from PIL import Image, ImageTk
+
+import ascii_core as core
+
+class App:
+    def __init__(self, root, path=None):
+        self.root = root
+        self.art = None          # full-size ASCII picture
+        self.camera = None
+        self.job = None
+        self.source = None       # picture being converted
+        self.small = None        # one pixel per letter
+        self.pending = None      # waiting slider redraw
+        self.need_resize = False
+        self.zoom, self.x, self.y = 1.0, 0.0, 0.0
+        self.fitted = True
+        self.redraw_job = None
+        self.paused = False
+        self.name = "webcam"    # used for saved file names
+        self.camera_index = 0
+        self.mirror_camera = True
+        self.video_writer = None
+        self.recording = False
+        bar = tk.Frame(root)
+        bar.pack(fill="x")
+        tk.Button(bar, text="Open image", command=self.open_dialog).pack(side="left", padx=4, pady=4)
+        self.cam_button = tk.Button(bar, text="Start webcam", command=self.toggle_camera)
+        self.cam_button.pack(side="left")
+        self.freeze_button = tk.Button(bar, text="Freeze", command=self.toggle_freeze, state="disabled")
+        self.freeze_button.pack(side="left", padx=2)
+        self.switch_button = tk.Button(bar, text="Use camera 1", command=self.switch_camera)
+        self.switch_button.pack(side="left", padx=2)
+        for text, action in (("−", lambda: self.zoom_centre(0.8)),
+                             ("+", lambda: self.zoom_centre(1.25)), ("Fit", self.fit_view)):
+            tk.Button(bar, text=text, width=3, command=action).pack(side="left", padx=2)
+        self.zoom_label = tk.Label(bar, width=6)
+        self.zoom_label.pack(side="left")
+        self.save_buttons = []
+        for text, action in (("Save PNG", self.save_png), ("Save TXT", self.save_txt),
+                             ("Copy ASCII", self.copy_text), ("Record ASCII", self.toggle_record)):
+            button = tk.Button(bar, text=text, command=action, state="disabled")
+            button.pack(side="left", padx=2)
+            self.save_buttons.append(button)
+            if text == "Record ASCII":
+                self.record_button = button
+        self.status = tk.Label(bar, text="Open an image to start.")
+        self.status.pack(side="left", padx=8)
+        panel = tk.Frame(root)
+        panel.pack(fill="x")
+        self.cols = self.slider(panel, "Detail", 60, 300, 5, 135, resize=True)
+        self.brightness = self.slider(panel, "Brightness", 0.5, 2.5, 0.1, 1.4)
+        self.contrast = self.slider(panel, "Contrast", 0.5, 2.0, 0.1, 1.0)
+        self.charset = tk.StringVar(value="Classic")
+        self.colour_style = tk.StringVar(value="Original colour")
+        self.auto, self.edges = tk.BooleanVar(value=False), tk.BooleanVar(value=False)
+        tk.OptionMenu(panel, self.charset, *core.SETS,
+                      command=lambda _: self.schedule(False)).pack(side="left", padx=4)
+        tk.OptionMenu(panel, self.colour_style, "Original colour", "White", "Green Matrix",
+                      command=lambda _: self.schedule(False)).pack(side="left", padx=4)
+        for text, variable in (("Auto", self.auto), ("Edges", self.edges)):
+            tk.Checkbutton(panel, text=text, variable=variable,
+                           command=lambda: self.schedule(False)).pack(side="left")
+        tk.Button(panel, text="Reset", command=self.reset).pack(side="left", padx=4)
+        self.view = tk.Canvas(root, bg="black", highlightthickness=0)
+        self.view.pack(fill="both", expand=True)
+        self.view.bind("<Configure>", lambda event: self.show())
+        self.view.bind("<MouseWheel>", lambda e: self.zoom_at(e.x, e.y, 1.2 if e.delta > 0 else 1 / 1.2))
+        self.view.bind("<Button-4>", lambda e: self.zoom_at(e.x, e.y, 1.2))      # Linux wheel
+        self.view.bind("<Button-5>", lambda e: self.zoom_at(e.x, e.y, 1 / 1.2))
+        self.view.bind("<ButtonPress-1>", self.start_drag)
+        self.view.bind("<B1-Motion>", self.drag)
+        for key in ("<plus>", "<equal>"):
+            root.bind(key, lambda e: self.zoom_centre(1.25))
+        root.bind("<minus>", lambda e: self.zoom_centre(0.8))
+        root.bind("<Key-0>", lambda e: self.fit_view())
+        for key, dx, dy in (("Left", 60, 0), ("Right", -60, 0), ("Up", 0, 60), ("Down", 0, -60)):
+            root.bind(f"<{key}>", lambda e, dx=dx, dy=dy: self.pan(dx, dy))
+        root.protocol("WM_DELETE_WINDOW", self.close)
+        if path:
+            self.open(path)
+
+    def open_dialog(self):
+        types = [("Images", "*.png *.jpg *.jpeg *.webp *.bmp *.gif"), ("All files", "*.*")]
+        path = filedialog.askopenfilename(filetypes=types)
+        if path:
+            self.open(path)
+
+    def open(self, path):
+        try:
+            image = core.load_image(path)
+        except Exception:
+            messagebox.showerror("Cannot open", "That file could not be read as an image.")
+            return               # the current picture stays
+        self.stop_camera()
+        self.fitted = True
+        self.name = Path(path).stem
+        self.convert(image)
+
+    def slider(self, parent, label, low, high, step, default, resize=False):
+        scale = tk.Scale(parent, label=label, from_=low, to=high, resolution=step,
+                         orient="horizontal", length=160)
+        scale.set(default)
+        scale.default = default
+        scale.config(command=lambda value: self.schedule(resize))
+        scale.pack(side="left", padx=4)
+        return scale
+
+    def reset(self):
+        for scale in (self.cols, self.brightness, self.contrast):
+            scale.set(scale.default)
+        self.charset.set("Classic")
+        self.colour_style.set("Original colour")
+        self.auto.set(False)
+        self.edges.set(False)
+        self.schedule(True)
+
+    def schedule(self, resize):
+        """Redraw at most once every 60 ms while a slider moves."""
+        self.need_resize = self.need_resize or resize
+        if self.pending is None:
+            self.pending = self.root.after(60, self.run_pending)
+
+    def run_pending(self):
+        self.pending = None
+        self.refresh()
+
+    def convert(self, image):
+        self.source = image
+        self.need_resize = True
+        self.refresh()
+
+    def refresh(self):
+        if self.source is None:
+            return
+        wanted = int(self.cols.get())
+        if self.need_resize:
+            self.small = core.shrink(self.source, wanted)
+            self.need_resize = False
+        charset = core.SETS[self.charset.get()]
+        self.chars = charset + core.EDGES
+        letters, colors = core.style(self.small, self.brightness.get(), self.contrast.get(),
+                                     charset, self.auto.get(), self.edges.get())
+        colors = core.apply_colour_style(colors, self.colour_style.get())
+        old = self.art
+        self.art = core.render(letters, colors, self.chars)
+        if self.recording and self.video_writer is not None:
+            import numpy as np
+            import cv2
+            frame = np.asarray(self.art.convert("RGB"), dtype=np.uint8)
+            if frame.shape[1] % 2 == 0 and frame.shape[0] % 2 == 0:
+                self.video_writer.write(cv2.cvtColor(frame, cv2.COLOR_RGB2BGR))
+        self.letters, self.colors = letters, colors
+        for button in self.save_buttons:
+            button.config(state="normal")
+        if old and not self.fitted and old.size != self.art.size:   # keep the centre
+            width, height = self.view.winfo_width(), self.view.winfo_height()
+            self.x = width / 2 - (width / 2 - self.x) / old.width * self.art.width
+            self.y = height / 2 - (height / 2 - self.y) / old.height * self.art.height
+        rows, cols = letters.shape
+        note = " (detail lowered: picture too large)" if cols < wanted else ""
+        self.status.config(text=f"{cols} x {rows} letters{note}")
+        self.show()
+
+    def fit_zoom(self):
+        return min(self.view.winfo_width() / self.art.width,
+                   self.view.winfo_height() / self.art.height)
+
+    def clamp(self):
+        """Keep the picture from being dragged out of view."""
+        def inside(offset, size, room):
+            if size <= room:
+                return (room - size) / 2
+            return min(0, max(room - size, offset))
+        self.x = inside(self.x, self.art.width * self.zoom, self.view.winfo_width())
+        self.y = inside(self.y, self.art.height * self.zoom, self.view.winfo_height())
+
+    def show(self):
+        self.redraw_job = None
+        if self.art is None:
+            return
+        width, height = self.view.winfo_width(), self.view.winfo_height()
+        if self.fitted:
+            self.zoom = self.fit_zoom()
+        self.clamp()
+        if self.zoom <= 1:           # zoomed out: shrink the full picture
+            size = (max(1, round(self.art.width * self.zoom)),
+                    max(1, round(self.art.height * self.zoom)))
+            picture, corner = self.art.resize(size, Image.BOX), (round(self.x), round(self.y))
+        else:                        # zoomed in: draw real letters
+            picture = core.render_view(self.letters, self.colors, self.zoom,
+                                       self.x, self.y, width, height, self.chars)
+            corner = (0, 0)
+        self.photo = ImageTk.PhotoImage(picture)
+        self.view.delete("all")
+        self.view.create_image(*corner, anchor="nw", image=self.photo)
+        self.zoom_label.config(text=f"{self.zoom:.0%}")
+
+    def show_soon(self):
+        if self.art is None:
+            return
+        self.clamp()
+        if self.redraw_job is None:
+            self.redraw_job = self.root.after(15, self.show)
+
+    def zoom_at(self, px, py, factor):
+        """Zoom so the letter under (px, py) stays there."""
+        if self.art is None:
+            return
+        fit = self.fit_zoom()
+        new = min(max(8.0, fit), max(fit, self.zoom * factor))
+        self.x = px - (px - self.x) / self.zoom * new
+        self.y = py - (py - self.y) / self.zoom * new
+        self.zoom = new
+        self.fitted = new <= fit
+        self.show_soon()
+
+    def zoom_centre(self, factor):
+        self.zoom_at(self.view.winfo_width() / 2, self.view.winfo_height() / 2, factor)
+
+    def pan(self, dx, dy):
+        self.x += dx
+        self.y += dy
+        self.show_soon()
+
+    def start_drag(self, event):
+        self.last = (event.x, event.y)
+
+    def drag(self, event):
+        self.pan(event.x - self.last[0], event.y - self.last[1])
+        self.last = (event.x, event.y)
+
+    def fit_view(self):
+        self.fitted = True
+        self.show()
+
+    def ask_path(self, ext):
+        return filedialog.asksaveasfilename(
+            initialfile=f"{self.name}_ascii.{ext}", defaultextension=f".{ext}",
+            filetypes=[(ext.upper(), f"*.{ext}")])
+
+    def save_png(self):
+        picture = self.art      # keep this frame, even if the webcam moves on
+        path = self.ask_path("png")
+        if not path:
+            return
+        try:
+            picture.save(path, "PNG")
+        except OSError as error:
+            messagebox.showerror("Could not save", str(error))
+
+    def save_txt(self):
+        text = core.to_text(self.letters, self.chars)
+        path = self.ask_path("txt")
+        if not path:
+            return
+        try:
+            with open(path, "w", encoding="utf-8", newline="\n") as file:
+                file.write(text)
+        except OSError as error:
+            messagebox.showerror("Could not save", str(error))
+
+    def copy_text(self):
+        text = core.to_text(self.letters, self.chars)
+        self.root.clipboard_clear()
+        self.root.clipboard_append(text)
+        self.status.config(text="ASCII art copied to clipboard.")
+
+    def toggle_record(self):
+        if self.recording:
+            self.recording = False
+            if self.video_writer:
+                self.video_writer.release()
+            self.video_writer = None
+            self.record_button.config(text="Record ASCII")
+            self.status.config(text="Recording stopped.")
+        else:
+            if self.art is None:
+                messagebox.showinfo("Record ASCII", "Open or start an image before recording.")
+                return
+            path = self.ask_path("mp4")
+            if not path:
+                return
+            try:
+                import cv2
+            except ImportError:
+                messagebox.showerror("Recording", "OpenCV is not installed. Run pip install -r requirements.txt.")
+                return
+            width = self.art.width - (self.art.width % 2)
+            height = self.art.height - (self.art.height % 2)
+            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+            writer = cv2.VideoWriter(path, fourcc, 10, (width, height))
+            if not writer.isOpened():
+                writer.release()
+                messagebox.showerror("Recording", "Could not create the MP4 video.")
+                return
+            self.video_writer = writer
+            self.recording = True
+            self.record_button.config(text="Stop recording")
+            self.status.config(text="Recording ASCII video.")
+
+    def toggle_camera(self):
+        if self.camera:
+            self.stop_camera()
+            return
+        try:
+            import cv2
+        except ImportError:
+            messagebox.showerror("Webcam", "OpenCV is not installed. Run pip install -r requirements.txt.")
+            return
+        camera = cv2.VideoCapture(self.camera_index)
+        if not camera.isOpened():
+            camera.release()
+            messagebox.showerror("Webcam", "Could not open the webcam. Check camera access and close apps using it.")
+            return
+        self.camera = camera
+        self.cam_button.config(text="Stop webcam")
+        self.freeze_button.config(state="normal")
+        self.name = "webcam"
+        self.fitted = True
+        self.next_frame()
+
+    def next_frame(self):
+        if not self.camera:
+            return
+        ok, frame = self.camera.read()
+        if not ok:
+            self.stop_camera()
+            return
+        rgb = frame[:, ::-1, ::-1].copy() if self.mirror_camera else frame[:, :, ::-1].copy()
+        self.convert(Image.fromarray(rgb))
+        self.job = self.root.after(15, self.next_frame)
+
+    def toggle_freeze(self):
+        """Pause on the current frame, or carry on with the live view."""
+        self.paused = not self.paused
+        self.freeze_button.config(text="Resume" if self.paused else "Freeze")
+        if not self.paused:
+            self.next_frame()
+        elif self.job:
+            self.root.after_cancel(self.job)
+            self.job = None
+
+    def stop_camera(self):
+        if not self.camera:
+            return
+        if self.job:
+            self.root.after_cancel(self.job)
+            self.job = None
+        self.camera.release()
+        self.camera = None
+        self.cam_button.config(text="Start webcam")
+        self.paused = False
+        self.freeze_button.config(text="Freeze", state="disabled")
+        if self.recording:
+            self.recording = False
+            if self.video_writer:
+                self.video_writer.release()
+            self.video_writer = None
+            self.record_button.config(text="Record ASCII")
+
+
+    def close(self):
+        self.stop_camera()
+        self.root.destroy()
+
+    def switch_camera(self):
+        was_running = self.camera is not None
+        if was_running:
+            self.stop_camera()
+        self.camera_index = 1 if self.camera_index == 0 else 0
+        self.mirror_camera = self.camera_index == 0
+        self.switch_button.config(text="Use camera 0" if self.camera_index == 1 else "Use camera 1")
+        if was_running:
+            self.toggle_camera()
+
+
+if __name__ == "__main__":
+    window = tk.Tk()
+    window.title("Colour ASCII")
+    window.geometry("1100x750")
+    App(window, sys.argv[1] if len(sys.argv) > 1 else None)
+    window.mainloop()
