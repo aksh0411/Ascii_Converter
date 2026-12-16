@@ -3,13 +3,18 @@
 python app.py            or    python app.py photo.jpg
 """
 import sys
+import time
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox
 
+import numpy as np
 from PIL import Image, ImageTk
 
 import ascii_core as core
+
+FPS = 20    # frame rate of recorded video
+
 
 class App:
     def __init__(self, root, path=None):
@@ -25,11 +30,11 @@ class App:
         self.fitted = True
         self.redraw_job = None
         self.paused = False
-        self.name = "webcam"    # used for saved file names
+        self.writer = None       # video being recorded
+        self.pause_start = None
+        self.name = "webcam"     # used for saved file names
         self.camera_index = 0
         self.mirror_camera = True
-        self.video_writer = None
-        self.recording = False
         bar = tk.Frame(root)
         bar.pack(fill="x")
         tk.Button(bar, text="Open image", command=self.open_dialog).pack(side="left", padx=4, pady=4)
@@ -39,19 +44,18 @@ class App:
         self.freeze_button.pack(side="left", padx=2)
         self.switch_button = tk.Button(bar, text="Use camera 1", command=self.switch_camera)
         self.switch_button.pack(side="left", padx=2)
+        self.record_button = tk.Button(bar, text="Record", command=self.toggle_record, state="disabled")
+        self.record_button.pack(side="left", padx=2)
         for text, action in (("−", lambda: self.zoom_centre(0.8)),
                              ("+", lambda: self.zoom_centre(1.25)), ("Fit", self.fit_view)):
             tk.Button(bar, text=text, width=3, command=action).pack(side="left", padx=2)
         self.zoom_label = tk.Label(bar, width=6)
         self.zoom_label.pack(side="left")
         self.save_buttons = []
-        for text, action in (("Save PNG", self.save_png), ("Save TXT", self.save_txt),
-                             ("Copy ASCII", self.copy_text), ("Record ASCII", self.toggle_record)):
+        for text, action in (("Save PNG", self.save_png), ("Save TXT", self.save_txt), ("Copy text", self.copy_text)):
             button = tk.Button(bar, text=text, command=action, state="disabled")
             button.pack(side="left", padx=2)
             self.save_buttons.append(button)
-            if text == "Record ASCII":
-                self.record_button = button
         self.status = tk.Label(bar, text="Open an image to start.")
         self.status.pack(side="left", padx=8)
         panel = tk.Frame(root)
@@ -60,11 +64,11 @@ class App:
         self.brightness = self.slider(panel, "Brightness", 0.5, 2.5, 0.1, 1.4)
         self.contrast = self.slider(panel, "Contrast", 0.5, 2.0, 0.1, 1.0)
         self.charset = tk.StringVar(value="Classic")
-        self.colour_style = tk.StringVar(value="Original colour")
+        self.tint = tk.StringVar(value="Original")
         self.auto, self.edges = tk.BooleanVar(value=False), tk.BooleanVar(value=False)
         tk.OptionMenu(panel, self.charset, *core.SETS,
                       command=lambda _: self.schedule(False)).pack(side="left", padx=4)
-        tk.OptionMenu(panel, self.colour_style, "Original colour", "White", "Green Matrix",
+        tk.OptionMenu(panel, self.tint, "Original", "White", "Matrix",
                       command=lambda _: self.schedule(False)).pack(side="left", padx=4)
         for text, variable in (("Auto", self.auto), ("Edges", self.edges)):
             tk.Checkbutton(panel, text=text, variable=variable,
@@ -118,9 +122,9 @@ class App:
         for scale in (self.cols, self.brightness, self.contrast):
             scale.set(scale.default)
         self.charset.set("Classic")
-        self.colour_style.set("Original colour")
         self.auto.set(False)
         self.edges.set(False)
+        self.tint.set("Original")
         self.schedule(True)
 
     def schedule(self, resize):
@@ -148,16 +152,9 @@ class App:
         charset = core.SETS[self.charset.get()]
         self.chars = charset + core.EDGES
         letters, colors = core.style(self.small, self.brightness.get(), self.contrast.get(),
-                                     charset, self.auto.get(), self.edges.get())
-        colors = core.apply_colour_style(colors, self.colour_style.get())
+                                     charset, self.auto.get(), self.edges.get(), self.tint.get())
         old = self.art
         self.art = core.render(letters, colors, self.chars)
-        if self.recording and self.video_writer is not None:
-            import numpy as np
-            import cv2
-            frame = np.asarray(self.art.convert("RGB"), dtype=np.uint8)
-            if frame.shape[1] % 2 == 0 and frame.shape[0] % 2 == 0:
-                self.video_writer.write(cv2.cvtColor(frame, cv2.COLOR_RGB2BGR))
         self.letters, self.colors = letters, colors
         for button in self.save_buttons:
             button.config(state="normal")
@@ -171,8 +168,9 @@ class App:
         self.show()
 
     def fit_zoom(self):
-        return min(self.view.winfo_width() / self.art.width,
-                   self.view.winfo_height() / self.art.height)
+        width = max(1, self.view.winfo_width())
+        height = max(1, self.view.winfo_height())
+        return min(width / self.art.width, height / self.art.height)
 
     def clamp(self):
         """Keep the picture from being dragged out of view."""
@@ -188,6 +186,8 @@ class App:
         if self.art is None:
             return
         width, height = self.view.winfo_width(), self.view.winfo_height()
+        if width <= 0 or height <= 0:
+            return
         if self.fitted:
             self.zoom = self.fit_zoom()
         self.clamp()
@@ -216,9 +216,10 @@ class App:
         if self.art is None:
             return
         fit = self.fit_zoom()
-        new = min(max(8.0, fit), max(fit, self.zoom * factor))
-        self.x = px - (px - self.x) / self.zoom * new
-        self.y = py - (py - self.y) / self.zoom * new
+        current = self.zoom or fit
+        new = min(max(8.0, fit), max(fit, current * factor))
+        self.x = px - (px - self.x) / current * new
+        self.y = py - (py - self.y) / current * new
         self.zoom = new
         self.fitted = new <= fit
         self.show_soon()
@@ -268,45 +269,6 @@ class App:
         except OSError as error:
             messagebox.showerror("Could not save", str(error))
 
-    def copy_text(self):
-        text = core.to_text(self.letters, self.chars)
-        self.root.clipboard_clear()
-        self.root.clipboard_append(text)
-        self.status.config(text="ASCII art copied to clipboard.")
-
-    def toggle_record(self):
-        if self.recording:
-            self.recording = False
-            if self.video_writer:
-                self.video_writer.release()
-            self.video_writer = None
-            self.record_button.config(text="Record ASCII")
-            self.status.config(text="Recording stopped.")
-        else:
-            if self.art is None:
-                messagebox.showinfo("Record ASCII", "Open or start an image before recording.")
-                return
-            path = self.ask_path("mp4")
-            if not path:
-                return
-            try:
-                import cv2
-            except ImportError:
-                messagebox.showerror("Recording", "OpenCV is not installed. Run pip install -r requirements.txt.")
-                return
-            width = self.art.width - (self.art.width % 2)
-            height = self.art.height - (self.art.height % 2)
-            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-            writer = cv2.VideoWriter(path, fourcc, 10, (width, height))
-            if not writer.isOpened():
-                writer.release()
-                messagebox.showerror("Recording", "Could not create the MP4 video.")
-                return
-            self.video_writer = writer
-            self.recording = True
-            self.record_button.config(text="Stop recording")
-            self.status.config(text="Recording ASCII video.")
-
     def toggle_camera(self):
         if self.camera:
             self.stop_camera()
@@ -314,7 +276,7 @@ class App:
         try:
             import cv2
         except ImportError:
-            messagebox.showerror("Webcam", "OpenCV is not installed. Run pip install -r requirements.txt.")
+            messagebox.showerror("Webcam", "OpenCV is not installed. Run pip install -r python/requirements.txt.")
             return
         camera = cv2.VideoCapture(self.camera_index)
         if not camera.isOpened():
@@ -324,6 +286,7 @@ class App:
         self.camera = camera
         self.cam_button.config(text="Stop webcam")
         self.freeze_button.config(state="normal")
+        self.record_button.config(state="normal")
         self.name = "webcam"
         self.fitted = True
         self.next_frame()
@@ -337,21 +300,81 @@ class App:
             return
         rgb = frame[:, ::-1, ::-1].copy() if self.mirror_camera else frame[:, :, ::-1].copy()
         self.convert(Image.fromarray(rgb))
+        self.record_frame()
         self.job = self.root.after(15, self.next_frame)
+
+    def toggle_record(self):
+        if self.writer:
+            self.stop_record()
+            return
+        if not self.camera or self.art is None:
+            return
+        path = filedialog.asksaveasfilename(initialfile="webcam_ascii.mp4", defaultextension=".mp4",
+                                            filetypes=[("MP4 video", "*.mp4")])
+        if not path or not self.camera:
+            return
+        try:
+            import cv2
+        except ImportError:
+            messagebox.showerror("Record", "OpenCV is not installed. Run pip install -r python/requirements.txt.")
+            return
+        writer = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*"mp4v"), FPS, self.art.size)
+        if not writer.isOpened():
+            writer.release()
+            messagebox.showerror("Record", "Could not create the video file.")
+            return
+        now = time.monotonic()
+        self.writer, self.record_size = writer, self.art.size
+        self.record_start, self.record_count = now, 0
+        self.pause_start = now if self.paused else None
+        self.record_button.config(text="Stop recording")
+
+    def record_frame(self):
+        """Write enough copies of this frame to keep the video at real speed."""
+        if not self.writer or self.paused:
+            return
+        picture = self.art if self.art.size == self.record_size else self.art.resize(self.record_size)
+        frame = np.ascontiguousarray(np.asarray(picture)[:, :, ::-1])     # RGB to BGR
+        due = int((time.monotonic() - self.record_start) * FPS) + 1
+        while self.record_count < due:
+            self.writer.write(frame)
+            self.record_count += 1
+
+    def stop_record(self):
+        if not self.writer:
+            return
+        self.writer.release()
+        self.writer = None
+        self.pause_start = None
+        self.record_button.config(text="Record")
+        self.status.config(text="Video saved.")
+
+    def copy_text(self):
+        self.root.clipboard_clear()
+        self.root.clipboard_append(core.to_text(self.letters, self.chars))
+        self.status.config(text="Text copied.")
 
     def toggle_freeze(self):
         """Pause on the current frame, or carry on with the live view."""
         self.paused = not self.paused
         self.freeze_button.config(text="Resume" if self.paused else "Freeze")
         if not self.paused:
+            if self.writer and self.pause_start is not None:
+                self.record_start += time.monotonic() - self.pause_start
+            self.pause_start = None
             self.next_frame()
-        elif self.job:
-            self.root.after_cancel(self.job)
-            self.job = None
+        else:
+            if self.writer:
+                self.pause_start = time.monotonic()
+            if self.job:
+                self.root.after_cancel(self.job)
+                self.job = None
 
     def stop_camera(self):
         if not self.camera:
             return
+        self.stop_record()
+        self.record_button.config(state="disabled")
         if self.job:
             self.root.after_cancel(self.job)
             self.job = None
@@ -359,18 +382,8 @@ class App:
         self.camera = None
         self.cam_button.config(text="Start webcam")
         self.paused = False
+        self.pause_start = None
         self.freeze_button.config(text="Freeze", state="disabled")
-        if self.recording:
-            self.recording = False
-            if self.video_writer:
-                self.video_writer.release()
-            self.video_writer = None
-            self.record_button.config(text="Record ASCII")
-
-
-    def close(self):
-        self.stop_camera()
-        self.root.destroy()
 
     def switch_camera(self):
         was_running = self.camera is not None
@@ -381,6 +394,10 @@ class App:
         self.switch_button.config(text="Use camera 0" if self.camera_index == 1 else "Use camera 1")
         if was_running:
             self.toggle_camera()
+
+    def close(self):
+        self.stop_camera()
+        self.root.destroy()
 
 
 if __name__ == "__main__":
