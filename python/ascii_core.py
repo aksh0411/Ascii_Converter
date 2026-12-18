@@ -12,6 +12,14 @@ EDGES = "|/-\\"
 SETS = {"Classic": CHARS, "Blocks": " ░▒▓█", "Binary": " 01",
         "Detailed": " .,:;i!lI?+_-~<>tfjrxnuvczXYUJCLQ0OZmwqpdbkhao*#MW&8%B@$"}
 TINTS = {"White": (1.0, 1.0, 1.0), "Matrix": (0.0, 1.0, 0.25)}
+BAYER_4X4 = (
+    np.array([
+        [0, 8, 2, 10],
+        [12, 4, 14, 6],
+        [3, 11, 1, 9],
+        [15, 7, 13, 5],
+    ], dtype=np.float32) / 16.0 - 0.5
+)
 
 
 def load_image(path):
@@ -37,28 +45,116 @@ def shrink(image, cols=135):
     return np.asarray(image.resize(grid_size(*image.size, cols), Image.BOX))
 
 
-def style(small, brightness=1.4, contrast=1.0, charset=CHARS, auto=False, edges=False, tint="Original"):
+def percentile_bounds(gray, low_pct=0.02, high_pct=0.98):
+    """Return (low, high) luminance bounds using a 256-bin histogram."""
+    bins = np.bincount(np.clip(gray + 0.5, 0, 255).astype(np.uint8).ravel(), minlength=256)
+    total = int(bins.sum())
+    if total == 0:
+        return 0.0, 255.0
+    low_target = int(low_pct * (total - 1))
+    high_target = int(high_pct * (total - 1))
+    cum = np.cumsum(bins)
+    low = float(np.searchsorted(cum, low_target, side="right"))
+    high = float(np.searchsorted(cum, high_target, side="right"))
+    return low, high
+
+
+def sharpen_gray(gray, amount):
+    """Apply a fast 3x3 unsharp mask to luminance."""
+    if amount <= 0 or min(gray.shape) < 3:
+        return gray
+    out = gray.copy()
+    center = gray[1:-1, 1:-1]
+    lap = 4.0 * center - gray[:-2, 1:-1] - gray[2:, 1:-1] - gray[1:-1, :-2] - gray[1:-1, 2:]
+    out[1:-1, 1:-1] = np.clip(center + (amount * 0.25) * lap, 0.0, 255.0)
+    return out
+
+
+def floyd_steinberg(gray, n):
+    """Quantize 2D luminance array to [0, n - 1] with Floyd-Steinberg dithering."""
+    rows, cols = gray.shape
+    buf = gray.astype(np.float32).copy()
+    letters = np.empty((rows, cols), dtype=np.uint8)
+    scale = 255.0 / max(1, n - 1)
+    for y in range(rows):
+        row = buf[y]
+        next_row = buf[y + 1] if y + 1 < rows else None
+        for x in range(cols):
+            old = float(np.clip(row[x], 0.0, 255.0))
+            k = min(n - 1, int(old * n // 256))
+            letters[y, x] = k
+            err = old - k * scale
+            if x + 1 < cols:
+                row[x + 1] += err * (7.0 / 16.0)
+            if next_row is not None:
+                if x > 0:
+                    next_row[x - 1] += err * (3.0 / 16.0)
+                next_row[x] += err * (5.0 / 16.0)
+                if x + 1 < cols:
+                    next_row[x + 1] += err * (1.0 / 16.0)
+    return letters
+
+
+def style(
+    small,
+    brightness=1.4,
+    contrast=1.0,
+    charset=CHARS,
+    auto=False,
+    edges=False,
+    tint="Original",
+    gamma=1.0,
+    sharpness=0.0,
+    dither="off",
+    edge_sensitivity=6,
+    auto_bounds=None,
+):
     """Return letter numbers and colours. Numbers count into charset + EDGES."""
-    gray = (small.astype(int) @ np.array([299, 587, 114])) / 1000.0
+    gray = (small.astype(np.float32) @ np.array([0.299, 0.587, 0.114], dtype=np.float32))
     if auto:                       # stretch between the darkest and lightest 2%
-        ordered = np.sort(gray, axis=None)
-        low, high = (ordered[int(p * (ordered.size - 1))] for p in (0.02, 0.98))
+        low, high = auto_bounds if auto_bounds is not None else percentile_bounds(gray)
         if high - low >= 10:
-            gray = (gray - low) * 255 / (high - low)
-        brightness *= 255 / max(high, 100) / 1.4
-    gray = np.clip((gray - 128) * contrast + 128, 0, 255)
+            gray = (gray - low) * (255.0 / (high - low))
+        brightness *= 255.0 / max(high, 100.0) / 1.4
+
+    gamma = max(0.2, float(gamma))
+    if abs(gamma - 1.0) > 1e-3:
+        inv_gamma = 1.0 / gamma
+        gray = 255.0 * np.power(np.clip(gray / 255.0, 0.0, 1.0), inv_gamma)
+
+    gray = np.clip((gray - 128.0) * contrast + 128.0, 0.0, 255.0)
+    gray = sharpen_gray(gray, float(sharpness))
+
     n = len(charset)
-    letters = np.minimum(n - 1, (gray * n // 256).astype(int)).astype(np.uint8)
-    if edges and min(gray.shape) > 2:          # outline strong edges
+    if dither == "bayer" and n > 1:
+        rows, cols = gray.shape
+        tiled = np.tile(BAYER_4X4, (math.ceil(rows / 4), math.ceil(cols / 4)))[:rows, :cols]
+        dithered = np.clip(gray + tiled * (255.0 / (n - 1)), 0.0, 255.0)
+        letters = np.minimum(n - 1, (dithered * n // 256).astype(int)).astype(np.uint8)
+    elif dither == "floyd" and n > 1:
+        letters = floyd_steinberg(gray, n)
+    else:
+        letters = np.minimum(n - 1, (gray * n // 256).astype(int)).astype(np.uint8)
+
+    edge_mode = "overlay" if edges is True else (edges or "off")
+    if edge_mode in ("overlay", "outline") and min(gray.shape) > 2:
         a, b, c = gray[:-2, :-2], gray[:-2, 1:-1], gray[:-2, 2:]
         d, f = gray[1:-1, :-2], gray[1:-1, 2:]
         p, q, r = gray[2:, :-2], gray[2:, 1:-1], gray[2:, 2:]
         gx = c + 2 * f + r - a - 2 * d - p
         gy = p + 2 * q + r - a - 2 * b - c
+        threshold = max(40.0, 424.0 - float(edge_sensitivity) * 34.0)
         angle = np.round(np.arctan2(gy / CH, gx / CW) / (np.pi / 4)).astype(int)
-        inner, strong = letters[1:-1, 1:-1], np.hypot(gx, gy) > 220
+        strong = np.hypot(gx, gy) > threshold
+        if edge_mode == "outline":
+            letters.fill(0)
+        inner = letters[1:-1, 1:-1]
         inner[strong] = n + angle[strong] % 4
-    colors = (np.clip(small.astype(np.float32) * brightness, 0, 255) + 0.5).astype(np.uint8)
+
+    rgb = small.astype(np.float32) * brightness
+    if abs(gamma - 1.0) > 1e-3:
+        rgb = 255.0 * np.power(np.clip(rgb / 255.0, 0.0, 1.0), 1.0 / gamma)
+    colors = (np.clip(rgb, 0.0, 255.0) + 0.5).astype(np.uint8)
     if tint in TINTS:                          # colour style
         light = colors @ np.array([0.299, 0.587, 0.114])
         colors = (light[..., None] * np.array(TINTS[tint]) + 0.5).astype(np.uint8)

@@ -14,6 +14,8 @@ from PIL import Image, ImageTk
 import ascii_core as core
 
 FPS = 20    # frame rate of recorded video
+DITHER_MODES = {"Off": "off", "Bayer 4x4": "bayer", "Floyd-Steinberg": "floyd"}
+EDGE_MODES = {"Off": "off", "Overlay": "overlay", "Outline": "outline"}
 
 
 class App:
@@ -35,6 +37,7 @@ class App:
         self.name = "webcam"     # used for saved file names
         self.camera_index = 0
         self.mirror_camera = True
+        self.smooth_bounds = None
         bar = tk.Frame(root)
         bar.pack(fill="x")
         tk.Button(bar, text="Open image", command=self.open_dialog).pack(side="left", padx=4, pady=4)
@@ -60,20 +63,32 @@ class App:
         self.status.pack(side="left", padx=8)
         panel = tk.Frame(root)
         panel.pack(fill="x")
-        self.cols = self.slider(panel, "Detail", 60, 300, 5, 135, resize=True)
+        self.cols = self.slider(panel, "Width", 60, 300, 5, 120, resize=True)
         self.brightness = self.slider(panel, "Brightness", 0.5, 2.5, 0.1, 1.4)
         self.contrast = self.slider(panel, "Contrast", 0.5, 2.0, 0.1, 1.0)
+        self.gamma = self.slider(panel, "Gamma", 0.5, 2.2, 0.05, 1.2)
+        self.sharpness = self.slider(panel, "Sharpness", 0.0, 2.0, 0.1, 0.0)
+        panel2 = tk.Frame(root)
+        panel2.pack(fill="x", pady=(0, 4))
         self.charset = tk.StringVar(value="Classic")
         self.tint = tk.StringVar(value="Original")
-        self.auto, self.edges = tk.BooleanVar(value=False), tk.BooleanVar(value=False)
-        tk.OptionMenu(panel, self.charset, *core.SETS,
+        self.dither = tk.StringVar(value="Off")
+        self.edges_mode = tk.StringVar(value="Off")
+        self.auto = tk.BooleanVar(value=False)
+        tk.OptionMenu(panel2, self.charset, *core.SETS,
                       command=lambda _: self.schedule(False)).pack(side="left", padx=4)
-        tk.OptionMenu(panel, self.tint, "Original", "White", "Matrix",
+        tk.OptionMenu(panel2, self.tint, "Original", "White", "Matrix",
                       command=lambda _: self.schedule(False)).pack(side="left", padx=4)
-        for text, variable in (("Auto", self.auto), ("Edges", self.edges)):
-            tk.Checkbutton(panel, text=text, variable=variable,
-                           command=lambda: self.schedule(False)).pack(side="left")
-        tk.Button(panel, text="Reset", command=self.reset).pack(side="left", padx=4)
+        tk.Label(panel2, text="Dither:").pack(side="left", padx=(4, 0))
+        tk.OptionMenu(panel2, self.dither, *DITHER_MODES,
+                      command=lambda _: self.schedule(False)).pack(side="left", padx=2)
+        tk.Label(panel2, text="Edges:").pack(side="left", padx=(4, 0))
+        tk.OptionMenu(panel2, self.edges_mode, *EDGE_MODES,
+                      command=lambda _: self.schedule(False)).pack(side="left", padx=2)
+        self.edge_sens = self.slider(panel2, "Edge sens", 1, 10, 1, 6, length=120)
+        tk.Checkbutton(panel2, text="Auto", variable=self.auto,
+                       command=lambda: self.schedule(False)).pack(side="left")
+        tk.Button(panel2, text="Reset", command=self.reset).pack(side="left", padx=4)
         self.view = tk.Canvas(root, bg="black", highlightthickness=0)
         self.view.pack(fill="both", expand=True)
         self.view.bind("<Configure>", lambda event: self.show())
@@ -105,13 +120,14 @@ class App:
             messagebox.showerror("Cannot open", "That file could not be read as an image.")
             return               # the current picture stays
         self.stop_camera()
+        self.smooth_bounds = None
         self.fitted = True
         self.name = Path(path).stem
         self.convert(image)
 
-    def slider(self, parent, label, low, high, step, default, resize=False):
+    def slider(self, parent, label, low, high, step, default, resize=False, length=140):
         scale = tk.Scale(parent, label=label, from_=low, to=high, resolution=step,
-                         orient="horizontal", length=160)
+                         orient="horizontal", length=length)
         scale.set(default)
         scale.default = default
         scale.config(command=lambda value: self.schedule(resize))
@@ -119,12 +135,14 @@ class App:
         return scale
 
     def reset(self):
-        for scale in (self.cols, self.brightness, self.contrast):
+        for scale in (self.cols, self.brightness, self.contrast, self.gamma, self.sharpness, self.edge_sens):
             scale.set(scale.default)
         self.charset.set("Classic")
         self.auto.set(False)
-        self.edges.set(False)
+        self.edges_mode.set("Off")
+        self.dither.set("Off")
         self.tint.set("Original")
+        self.smooth_bounds = None
         self.schedule(True)
 
     def schedule(self, resize):
@@ -142,6 +160,16 @@ class App:
         self.need_resize = True
         self.refresh()
 
+    def _next_auto_bounds(self):
+        gray = self.small.astype(np.float32) @ np.array([0.299, 0.587, 0.114], dtype=np.float32)
+        low, high = core.percentile_bounds(gray)
+        if self.camera is not None and not self.paused and self.smooth_bounds is not None:
+            prev_low, prev_high = self.smooth_bounds
+            low = prev_low * 0.8 + low * 0.2
+            high = prev_high * 0.8 + high * 0.2
+        self.smooth_bounds = (low, high)
+        return self.smooth_bounds
+
     def refresh(self):
         if self.source is None:
             return
@@ -151,8 +179,23 @@ class App:
             self.need_resize = False
         charset = core.SETS[self.charset.get()]
         self.chars = charset + core.EDGES
-        letters, colors = core.style(self.small, self.brightness.get(), self.contrast.get(),
-                                     charset, self.auto.get(), self.edges.get(), self.tint.get())
+        bounds = self._next_auto_bounds() if self.auto.get() else None
+        if not self.auto.get():
+            self.smooth_bounds = None
+        letters, colors = core.style(
+            self.small,
+            self.brightness.get(),
+            self.contrast.get(),
+            charset,
+            self.auto.get(),
+            EDGE_MODES[self.edges_mode.get()],
+            self.tint.get(),
+            gamma=self.gamma.get(),
+            sharpness=self.sharpness.get(),
+            dither=DITHER_MODES[self.dither.get()],
+            edge_sensitivity=self.edge_sens.get(),
+            auto_bounds=bounds,
+        )
         old = self.art
         self.art = core.render(letters, colors, self.chars)
         self.letters, self.colors = letters, colors
@@ -284,6 +327,7 @@ class App:
             messagebox.showerror("Webcam", "Could not open the webcam. Check camera access and close apps using it.")
             return
         self.camera = camera
+        self.smooth_bounds = None
         self.cam_button.config(text="Stop webcam")
         self.freeze_button.config(state="normal")
         self.record_button.config(state="normal")
@@ -380,6 +424,7 @@ class App:
             self.job = None
         self.camera.release()
         self.camera = None
+        self.smooth_bounds = None
         self.cam_button.config(text="Start webcam")
         self.paused = False
         self.pause_start = None

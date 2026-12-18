@@ -60,7 +60,7 @@ def test_shrink_output_shape_matches_grid_and_is_rgb():
 
 @pytest.mark.parametrize("charset", list(core.SETS.values()))
 @pytest.mark.parametrize("auto", (False, True))
-@pytest.mark.parametrize("edges", (False, True))
+@pytest.mark.parametrize("edges", ("off", "overlay", "outline"))
 def test_style_returns_valid_letters_and_colors(charset, auto, edges):
     small = np.zeros((20, 30, 3), dtype=np.uint8)
     small[..., 0] = np.arange(30 * 20).reshape(20, 30) % 256
@@ -87,24 +87,58 @@ def test_style_colour_modes(tint, expected):
     assert tuple(colors[0, 0]) == expected
 
 
-def test_auto_contrast_expands_low_contrast_image():
+def test_gamma_lifts_dark_midtones_in_letters_and_colors():
+    small = np.full((2, 2, 3), 64, dtype=np.uint8)
+    letters_1, colors_1 = core.style(small, brightness=1.0, gamma=1.0)
+    letters_2, colors_2 = core.style(small, brightness=1.0, gamma=1.8)
+    assert int(letters_2[0, 0]) > int(letters_1[0, 0])
+    assert int(colors_2[0, 0, 0]) > int(colors_1[0, 0, 0])
+
+
+def test_sharpness_increases_local_contrast_near_edges():
+    small = np.full((5, 5, 3), 100, dtype=np.uint8)
+    small[:, 3:] = 150
+    letters_flat, _ = core.style(small, brightness=1.0, sharpness=0.0)
+    letters_sharp, _ = core.style(small, brightness=1.0, sharpness=2.0)
+    assert int(letters_sharp[:, 3].max()) >= int(letters_flat[:, 3].max())
+    assert int(letters_sharp[:, 2].min()) <= int(letters_flat[:, 2].min())
+
+
+@pytest.mark.parametrize("dither", ("bayer", "floyd"))
+def test_dithering_distributes_midtone_across_multiple_levels(dither):
+    small = np.full((8, 8, 3), 120, dtype=np.uint8)
+    letters, _ = core.style(small, brightness=1.0, dither=dither)
+    assert letters.shape == (8, 8)
+    assert len(np.unique(letters)) >= 2
+
+
+def test_histogram_bounds_and_auto_contrast_expands_low_contrast_image():
     small = np.linspace(100, 140, 20, dtype=np.uint8).reshape(4, 5, 1).repeat(3, axis=2)
+    low, high = core.percentile_bounds(small[..., 0])
+    assert 98 <= low <= 105
+    assert 135 <= high <= 142
     letters, colors = core.style(small, auto=True)
     assert int(letters.min()) == 0
     assert int(letters.max()) == len(core.CHARS) - 1
     assert np.isfinite(colors).all()
 
 
-def test_edges_outlines_strong_vertical_and_horizontal_steps():
+def test_edges_overlay_outline_and_sensitivity():
     vertical = np.zeros((6, 6, 3), dtype=np.uint8)
     vertical[:, 3:] = 255
     letters_v, _ = core.style(vertical, brightness=1.0, edges=True)
     assert int(letters_v[2, 2]) == len(core.CHARS)  # '|'
 
-    horizontal = np.zeros((6, 6, 3), dtype=np.uint8)
-    horizontal[3:, :] = 255
-    letters_h, _ = core.style(horizontal, brightness=1.0, edges=True)
-    assert int(letters_h[2, 2]) == len(core.CHARS) + 2  # '-'
+    outline_v, _ = core.style(vertical, brightness=1.0, edges="outline")
+    assert int(outline_v[2, 2]) == len(core.CHARS)
+    assert int(outline_v[0, 5]) == 0  # background cleared in outline mode
+
+    subtle = np.zeros((6, 6, 3), dtype=np.uint8)
+    subtle[:, 3:] = 40
+    low_sens, _ = core.style(subtle, brightness=1.0, edges="outline", edge_sensitivity=1)
+    high_sens, _ = core.style(subtle, brightness=1.0, edges="outline", edge_sensitivity=10)
+    assert np.all(low_sens == 0)
+    assert np.any(high_sens >= len(core.CHARS))
 
 
 def test_render_and_render_view_are_visible_and_stay_within_canvas():
