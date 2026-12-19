@@ -78,6 +78,8 @@ async function main() {
     await page.tap('#demobtn');
     await page.tap('#freeze');
 
+    // Rotate and resize the same page to catch stale canvas dimensions. Scrolling to the
+    // last setting must leave the preview in the same place.
     for (const [width, height] of [[320,568], [360,640], [390,844], [430,932], [768,1024],
       [568,320], [667,375], [844,390], [932,430], [390,844]]) {
       await page.setViewportSize({width,height});
@@ -105,6 +107,8 @@ async function main() {
       assert.equal(await page.isVisible('#reset'), false);
       await page.tap('#help');
       await page.evaluate(() => {
+        // Check every step on every viewport. A guide can be fully on screen yet still
+        // hide the control it is explaining.
         for (let i = 0; i < 9; i++) {
           const card = $('tour-card').getBoundingClientRect();
           const target = $('tour-focus').getBoundingClientRect();

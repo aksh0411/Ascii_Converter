@@ -137,8 +137,12 @@ class App:
         scale.pack(side="left", padx=4)
         return scale
 
+    # Use the same source profiles for opening and resetting. Photos get more detail and
+    # dithering, while the webcam uses fewer columns to keep frame times down.
     def apply_source_defaults(self):
         photo = self.source_kind == "image"
+        # An open video writer expects the dimensions it started with. Reset can still
+        # adjust the look without resizing the recording.
         if self.writer is None:
             self.cols.set({"image": 250, "camera": 135}.get(self.source_kind, self.cols.default))
         self.sharpness.set(0.7 if photo else self.sharpness.default)
@@ -174,6 +178,9 @@ class App:
         gray = self.small.astype(np.float32) @ np.array([0.299, 0.587, 0.114], dtype=np.float32)
         low, high = core.percentile_bounds(gray)
         if self.camera is not None and not self.paused and self.smooth_bounds is not None:
+            # Smooth small fluctuations to prevent flicker. If either percentile jumps by a
+            # quarter of the brightness range, apply the new exposure immediately so the
+            # old scene does not linger.
             prev_low, prev_high = self.smooth_bounds
             if max(abs(low - prev_low), abs(high - prev_high)) < 64:
                 low = prev_low * 0.8 + low * 0.2
@@ -338,6 +345,8 @@ class App:
             messagebox.showerror("Webcam", "Could not open the webcam. Check camera access and close apps using it.")
             return
         self.camera = camera
+        # Starting the webcam selects its profile. Switching lenses keeps the edits already
+        # made to that camera session.
         self.source_kind = "camera"
         if not switching:
             self.apply_source_defaults()
@@ -360,7 +369,9 @@ class App:
         rgb = frame[:, ::-1, ::-1].copy() if self.mirror_camera else frame[:, :, ::-1].copy()
         self.convert(Image.fromarray(rgb))
         self.record_frame()
-        # Include capture and conversion in the 30 Hz preview budget.
+        # The old fixed delay added 15 ms even after a slow frame. Subtract capture and
+        # rendering time from the 30 Hz preview budget, leaving Tk at least 1 ms for
+        # events.
         elapsed = time.monotonic() - started
         delay = max(1, round((1 / 30 - elapsed) * 1000))
         self.job = self.root.after(delay, self.next_frame)

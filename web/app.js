@@ -30,6 +30,8 @@ const ANSI_16 = [
   [0, 0, 255], [255, 0, 255], [0, 255, 255], [255, 255, 255]
 ];
 
+// The 16 Bayer thresholds average 7.5. Subtracting 8 gave the whole image a slight dark
+// bias, so centre the offsets on their actual mean.
 const BAYER_4X4 = [
   0, 8, 2, 10,
   12, 4, 14, 6,
@@ -48,6 +50,8 @@ const pip = $('pip'), pipCtx = pip.getContext('2d');
 const FONT = 'bold 13px Consolas, "DejaVu Sans Mono", Menlo, monospace';
 const video = Object.assign(document.createElement('video'), { muted: true, playsInline: true });
 
+// Camera permission and image decoding can finish out of order. Each new choice gets a
+// request number so a late result cannot replace a more recent source.
 let sourceRequest = 0;
 let image = null, grid = null, stream = null, videoFileUrl = null;
 let vfcHandle = 0, rafHandle = 0, demoRaf = 0, demoLast = 0, demoTime = 0;
@@ -70,6 +74,8 @@ const FRAME_MS = 1000 / 30;
 let fpsCount, fpsLast, drawTimeAcc, slowStreak, fastStreak;
 let liveLimit = Infinity, demoDue = 0, lastVideoTime = -1;
 
+// Start a fresh measurement window after a source change or pause. Counting time spent in
+// a hidden tab would make a healthy preview appear slow.
 function resetTiming() {
   fpsLast = null;
   fpsCount = drawTimeAcc = slowStreak = fastStreak = 0;
@@ -78,7 +84,8 @@ function resetTiming() {
 }
 resetTiming();
 
-// Reusable scratch buffers & canvases (zero per-frame typed-array allocations)
+// Reuse working arrays and canvases across frames to reduce garbage collection. Canvas
+// readback still creates fresh pixel data.
 const origCanvas = makeCanvas(1, 1), origCtx = origCanvas.getContext('2d');
 const smallCanvas = makeCanvas(1, 1), smallCtx = smallCanvas.getContext('2d', { willReadFrequently: true });
 const brailleCanvas = makeCanvas(1, 1), brailleCtx = brailleCanvas.getContext('2d', { willReadFrequently: true });
@@ -90,11 +97,14 @@ const histBuf = new Uint32Array(256);
 let artImgData = null, artImg32 = null, artImgW = 0, artImgH = 0;
 const IS_LE = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
 
-// Precomputed font glyph alpha masks (exact 1cb7e96 font glyphs for Standard, Detailed, Blocks, etc.)
+// Cache the opacity of each glyph separately from its colour. This lets every cell reuse
+// the same shape even when the camera colours change each frame.
 const glyphAtlasCache = new Map();
 let activeAtlas, activeAtlasKey = '';
 
 function buildGlyphAlpha(key, mode, chars) {
+  // Count Unicode code points just as the drawing loop does. A character encoded by two
+  // UTF-16 units should occupy only one slot in the sheet.
   const count = mode === 'braille' ? 256 : [...chars].length;
   const sheet = makeCanvas(CW * count, CH);
   const a = sheet.getContext('2d');
@@ -130,7 +140,8 @@ function buildGlyphAlpha(key, mode, chars) {
     [...chars].forEach((c, i) => a.fillText(c, i * CW, 0, CW));
   }
   const rgba = a.getImageData(0, 0, CW * count, CH).data;
-  // Store only inked pixels. Convert tile positions to row offsets once per width.
+  // Skip transparent pixels when building the atlas. A sparse glyph like a period then
+  // costs only a few writes per cell instead of 112 pixel checks on every frame.
   const alpha = [], positions = [], starts = new Uint32Array(count + 1);
   for (let k = 0; k < count; k++) {
     starts[k] = alpha.length;
@@ -148,6 +159,8 @@ function buildGlyphAlpha(key, mode, chars) {
     starts, alpha: Uint8Array.from(alpha), positions: Uint8Array.from(positions),
     offsets: new Uint32Array(alpha.length), width: 0
   };
+  // Each change to a custom ramp can create a new atlas. Evict the oldest entry to bound
+  // memory use during long editing sessions.
   if (glyphAtlasCache.size >= 16) glyphAtlasCache.delete(glyphAtlasCache.keys().next().value);
   glyphAtlasCache.set(key, entry);
   return entry;
@@ -160,6 +173,8 @@ function useAtlas(mode, chars) {
   activeAtlas = glyphAtlasCache.get(key) || buildGlyphAlpha(key, mode, chars);
 }
 
+// The cell count alone misses very tall, narrow images. Cap pixel height too so the export
+// canvas stays within the chosen 16,384-pixel limit.
 function gridSize(w, h, cols) {
   for (;;) {
     const rows = Math.max(1, Math.floor(h * cols * CW / (w * CH) + 0.5));
@@ -182,6 +197,8 @@ function shrink(src, sw, sh, cols, rows, mirror, isLiveVideo) {
   const maxStartW = isLiveVideo ? Math.min(sw, Math.max(cols * 4, 240)) : Math.max(1, Math.round(sw * Math.min(1, Math.sqrt(16e6 / (sw * sh)))));
   const maxStartH = isLiveVideo ? Math.min(sh, Math.max(rows * 4, 180)) : Math.max(1, Math.round(sh * Math.min(1, Math.sqrt(16e6 / (sw * sh)))));
   let c;
+  // The demo already lives in a small canvas. Read it directly and only copy the original
+  // when split comparison needs a second view.
   if (isLiveVideo && src === demoCanvas) {
     c = demoCanvas;
     if (comparing) drawSourceTo(origCanvas, origCtx, src, sw, sh, false);
@@ -246,6 +263,9 @@ function nearestAnsi16(r, g, b) {
   return bestIdx;
 }
 
+// Index zero is reserved for blank cells. Give custom ramps a leading space so the
+// renderer and text export agree on the first visible character. Enforce the input limits
+// here too because settings links bypass HTML maxlength.
 function getActiveRamp() {
   if (charMode === 'mytext') {
     const phrase = $('mytext').value.slice(0, 64).trim() || 'HELLO WORLD';
@@ -260,6 +280,8 @@ function getActiveRamp() {
   return (found && found.ramp) ? found.ramp : ' .:-=+*#%@';
 }
 
+// Keep the slider as the requested width. Only the live preview uses the temporary quality
+// limit, and an active recorder keeps its current frame width.
 function makeGrid(src, sw, sh, mirror, isLiveVideo = false) {
   const wanted = +$('cols').value;
   const recording = recorder && recorder.state !== 'inactive';
@@ -273,6 +295,8 @@ function makeGrid(src, sw, sh, mirror, isLiveVideo = false) {
   draw();
 }
 
+// Update the label only when its contents change. Rewriting the same text on every camera
+// frame can trigger unnecessary layout work.
 function updateStageInfo(cols, rows, wanted) {
   const label = charMode === 'braille'
     ? `${cols}×${rows} · ${(cols * rows * 8).toLocaleString()} dots`
@@ -290,7 +314,8 @@ function updateStageInfo(cols, rows, wanted) {
   }
 }
 
-// Fast single-pass Uint32Array glyph compositor over pure black (#000)
+// Pack each visible pixel into one 32-bit write. Channel order depends on the machine, so
+// the same bytes must reach the canvas on either byte order.
 function renderArtCanvas() {
   if (!grid) return;
   const { cols, rows, letters, chars, colors, mode } = grid;
@@ -334,7 +359,8 @@ function renderArtCanvas() {
   artDirty = false;
 }
 
-// Restored 1cb7e96 luminance pipeline: clean contrast + Auto levels + Invert without gamma distortion
+// Apply levels and contrast to luminance before choosing symbols. Keeping the colour
+// calculation separate lets brightness change the ink without changing the character ramp.
 function processLuminanceArray(srcBuf, count, low, invRange, contrast, invert) {
   for (let i = 0; i < count; i++) {
     let v = ((srcBuf[i] - low) * invRange - 128) * contrast + 128;
@@ -343,6 +369,8 @@ function processLuminanceArray(srcBuf, count, low, invRange, contrast, invert) {
   }
 }
 
+// Read neighbouring values from a copy so earlier edits cannot affect later pixels.
+// Braille uses this same filter on its individual dots, where the fine detail lives.
 function sharpen(values, cols, rows, amount) {
   if (!amount || cols < 3 || rows < 3) return;
   const count = cols * rows;
@@ -366,6 +394,8 @@ function draw() {
   const invert = $('invert').checked;
   let boost = +$('boost').value, low = 0, range = 255;
 
+  // Braille can grow the scratch array to eight samples per cell. Check both capacities
+  // independently when switching back to an ordinary character grid.
   if (grayBuf.length < n) grayBuf = new Float32Array(n);
   if (workBuf.length < n) workBuf = new Float32Array(n);
   for (let i = 0; i < n; i++) {
@@ -375,6 +405,8 @@ function draw() {
 
   if ($('auto').checked) {
     let [a, b] = histogramBounds(grayBuf, n);
+    // Blend small exposure changes to reduce flicker. A jump of 64 or more in either bound
+    // suggests a scene change, so use the new lighting immediately.
     if (isLiveVideo && !paused && smoothLow !== null &&
         Math.max(Math.abs(a - smoothLow), Math.abs(b - smoothHigh)) < 64) {
       a = smoothLow * 0.8 + a * 0.2;
@@ -476,6 +508,9 @@ function draw() {
       for (let x = 0; x < cols; x++) {
         const i = rowOff + x;
         const old = grayBuf[i] < 0 ? 0 : grayBuf[i] > 255 ? 255 : grayBuf[i];
+        // Round to the nearest level using the same spacing as the error calculation. The
+        // old floor rule could pick a more distant shade and spread excess error to
+        // neighbours.
         const k = Math.min(setLen - 1, Math.round(old / step));
         letters[i] = k;
         const err = old - k * step;
@@ -495,6 +530,8 @@ function draw() {
         const i = rowOff + x;
         const v = workBuf[i] + BAYER_4X4[by + (x & 3)] * scale;
         const clamped = v < 0 ? 0 : v > 255 ? 255 : v;
+        // After the Bayer offset, round to a real shade level. This keeps solid highlights
+        // and shadows from picking up stray dots.
         letters[i] = Math.min(setLen - 1, Math.round(clamped / scale));
       }
     }
@@ -504,7 +541,8 @@ function draw() {
     }
   }
 
-  // Simple On/Off Sobel edge overlay (exact 1cb7e96 threshold 220)
+  // Compare squared Sobel magnitudes to skip a square root per cell. Braille and Blocks
+  // keep their own shapes instead of being replaced by line characters.
   if (mode !== 'braille' && mode !== 'blocks' && edgesOn && cols > 2 && rows > 2) {
     for (let y = 1; y < rows - 1; y++) {
       const rowOff = y * cols;
@@ -520,7 +558,8 @@ function draw() {
     }
   }
 
-  // Colour mapping (matches 1cb7e96 boost on RGB)
+  // Apply the brightness boost before reducing the palette so the selected colour mode
+  // sees the adjusted RGB values.
   for (let i = 0; i < n; i++) {
     const j = i * 4;
     let red = Math.min(255, rgb[j] * boost);
@@ -544,6 +583,8 @@ function draw() {
     colors[j] = red; colors[j + 1] = green; colors[j + 2] = blue; colors[j + 3] = 255;
   }
 
+  // Defer rasterization until a preview or export needs it. A recorder reads the artwork
+  // canvas directly, so it needs a fresh frame even when the zoomed view draws text.
   artDirty = true;
   if (recorder && recorder.state !== 'inactive') renderArtCanvas();
 
@@ -606,7 +647,8 @@ function drawGlyphView(vw, vh, cw, ch) {
 function show() {
   if (!grid) return;
   const vw = out.clientWidth, vh = out.clientHeight;
-  // Keep high-DPI phone previews within a two-megapixel frame budget.
+  // Limit the live backing canvas on high-density phones to reduce pixel work. The full
+  // artwork and saved PNG dimensions remain independent of this display limit.
   const dpr = grid.isLiveVideo && phoneLayout.matches
     ? Math.min(devicePixelRatio || 1, 2, Math.sqrt(2e6 / (vw * vh)))
     : devicePixelRatio || 1;
@@ -624,6 +666,8 @@ function show() {
   const k = view.s * dpr, cw = CW * view.s, ch = CH * view.s;
   const drawAscii = () => {
     vctx.setTransform(k, 0, 0, k, view.x * dpr, view.y * dpr);
+    // A slight zoom used to trigger thousands of text calls per live frame. Reuse the
+    // raster through 2x for motion and at every scale for the seamless Blocks pattern.
     if (grid.mode === 'blocks' || k <= 1 || (grid.isLiveVideo && k <= 2)) {
       if (artDirty) renderArtCanvas();
       vctx.imageSmoothingQuality = grid.isLiveVideo && grid.mode !== 'blocks' ? 'low' : 'high';
@@ -733,6 +777,8 @@ onkeydown = e => {
 new ResizeObserver(showSoon).observe($('canvaswrap'));
 
 const phoneLayout = matchMedia('(max-width:900px), (pointer:coarse)');
+// Narrow screens put secondary exports in More so wrapping buttons cannot shrink the
+// preview. Keep the expanded state in sync when the menu closes.
 function closeExports() {
   if ($('more').getAttribute('aria-expanded') === 'true') $('more').setAttribute('aria-expanded', 'false');
 }
@@ -749,6 +795,8 @@ document.addEventListener('keydown', event => {
     $('more').focus();
   }
 });
+// Move the same snapshot strip into the scrolling controls on phones. New captures then
+// leave the preview height alone. Fullscreen needs the strip inside the stage.
 function placeSnapshots() {
   closeExports();
   if (phoneLayout.matches && !document.fullscreenElement) {
@@ -761,7 +809,8 @@ placeSnapshots();
 phoneLayout.addEventListener('change', placeSnapshots);
 matchMedia('(orientation:portrait)').addEventListener('change', closeExports);
 
-// Safari can shrink only the visual viewport while a text keyboard is open.
+// Some phone keyboards shrink only the visual viewport. Use that height while editing and
+// scroll the field into view without moving the preview off screen.
 function fitKeyboard() {
   const viewport = window.visualViewport;
   const field = document.activeElement;
@@ -858,7 +907,8 @@ function stopDemo() {
 function demoLoop(now) {
   if (sourceKind !== 'demo' || paused || document.hidden) { demoRaf = 0; return; }
   if (now + 1 >= demoDue) {
-    // Carry fractional time across refreshes without queuing missed frames.
+    // Advance the target time by one frame interval to avoid accumulating rounding drift.
+    // After a long stall, resume from now instead of rendering missed frames in a burst.
     demoDue = (demoDue && now + 1 < demoDue + FRAME_MS ? demoDue : now) + FRAME_MS;
     const start = performance.now();
     const dt = demoLast ? Math.min(0.1, (now - demoLast) / 1000) : 0.033;
@@ -871,6 +921,8 @@ function demoLoop(now) {
   demoRaf = requestAnimationFrame(demoLoop);
 }
 
+// Derive every source highlight from the same state. A fixed camera highlight used to stay
+// visible even while a file or the demo was on screen.
 function setSourceKind(kind) {
   hideEditTip();
   sourceKind = kind;
@@ -914,6 +966,8 @@ function cancelVideoLoop() {
   vfcHandle = rafHandle = 0;
 }
 
+// The first callback starts the clock. Only later callbacks complete intervals, so
+// counting the first one would add a phantom frame to the first FPS reading.
 function recordFpsSample(now, drawMs) {
   if (fpsLast === null) { fpsLast = now; return; }
   fpsCount++;
@@ -926,7 +980,9 @@ function recordFpsSample(now, drawMs) {
   fpsCount = drawTimeAcc = 0;
   fpsLast = now;
 
-  // Keep the requested detail for photos, frozen frames and saved settings.
+  // Leave detail alone during capture. Otherwise wait for two slow windows to reduce width
+  // and four fast ones to recover it. The wider recovery margin prevents oscillation
+  // around the frame budget.
   if (!$('autoq').checked || paused || gifRecording || (recorder && recorder.state !== 'inactive')) {
     slowStreak = fastStreak = 0;
     return;
@@ -944,6 +1000,8 @@ function recordFpsSample(now, drawMs) {
   }
 }
 
+// On browsers without video frame callbacks the display may refresh faster than playback.
+// Skip unchanged timestamps and include the camera thumbnail in the measured work.
 function onVideoFrame(now) {
   if ((sourceKind !== 'camera' && sourceKind !== 'video') || paused || document.hidden) return;
   if (video.readyState >= 2 && video.videoWidth &&
@@ -958,6 +1016,8 @@ function onVideoFrame(now) {
   scheduleVideoFrame();
 }
 
+// Allow only one outstanding callback. Resume and visibility events can both request a
+// restart and would otherwise create parallel render loops.
 function scheduleVideoFrame() {
   if (vfcHandle || rafHandle) return;
   if ((sourceKind !== 'camera' && sourceKind !== 'video') || paused || document.hidden) return;
@@ -1006,11 +1066,15 @@ $('freeze').onclick = () => {
     if (paused) video.pause();
     else video.play().catch(() => {});
   }
+  // Hide the live thumbnail before displaying the captured frame. It would otherwise
+  // remain over the still until playback resumed.
   if (paused) { cancelVideoLoop(); updatePip(); grabFrame(); convertImage(); $('fps').textContent = 'Paused'; }
   else { still = null; resetTiming(); scheduleVideoFrame(); }
   $('freeze').textContent = paused ? 'Resume' : 'Freeze';
 };
 
+// Detach file callbacks before unloading the video so an old load or error event cannot
+// restart rendering or tear down the next source.
 function stopVideoSource() {
   video.onloadeddata = video.onerror = null;
   liveLimit = Infinity;
@@ -1058,6 +1122,8 @@ async function startCamera(switching = false) {
         frameRate: { ideal: 30 }
       }
     });
+    // A camera may become available after the user has moved on. Release its tracks
+    // immediately so the unused device does not keep capturing.
     if (request !== sourceRequest) {
       acquired.getTracks().forEach(track => track.stop());
       return;
@@ -1121,6 +1187,8 @@ function loadFile(f) {
     videoFileUrl = URL.createObjectURL(f);
     video.src = videoFileUrl;
     video.loop = true;
+    // Apply video defaults once the first frame is ready. Clearing the handler prevents
+    // later loads from overwriting manual adjustments.
     video.onloadeddata = () => {
       video.onloadeddata = null;
       applySourceDefaults(sourceKind);
@@ -1307,7 +1375,8 @@ document.querySelectorAll('#edgetoggle button').forEach(btn => {
   };
 });
 
-// Apply once per successful source change. Freeze and resume keep manual edits.
+// Apply a profile once when a source opens or Reset is pressed. Photos can afford more
+// columns and error diffusion. Moving sources start lighter to keep up with playback.
 let nextSourceSettings = null;
 function applySourceDefaults(kind, reset = false) {
   const photo = kind === 'image';
@@ -1323,6 +1392,8 @@ function applySourceDefaults(kind, reset = false) {
   nextSourceSettings = null;
 }
 
+// Apply source settings without drawing the previous grid. A preset selected during
+// editing still redraws immediately, while a shared link can wait for the first frame.
 function applySettings(s, render = true) {
   if (render && !grid) nextSourceSettings = s;
   const prevChar = charMode;
@@ -1357,6 +1428,8 @@ function applySettings(s, render = true) {
   else draw();
 }
 
+// Save the requested width and Auto quality setting together. A temporary slowdown should
+// not lower the detail stored in a preset or shared link.
 function currentSettings() {
   return {
     charMode, colourMode, swatchHex,
@@ -1425,6 +1498,8 @@ function showValues() {
   $('sharpv').value = (+$('sharpness').value).toFixed(1);
 }
 
+// A manual width or Auto quality change supersedes the previous performance limit. Clear
+// both streaks so stale samples cannot immediately undo the change.
 function resetQuality() {
   liveLimit = Infinity;
   slowStreak = fastStreak = 0;
@@ -1455,6 +1530,8 @@ $('mirror').onchange = () => {
   if (still && stillFromCamera) convertImage();
 };
 
+// Keep the divider, accessible button state and label together. A source change must clear
+// all three or the preview can look stuck in comparison mode.
 function setComparison(enabled) {
   hideEditTip();
   comparing = enabled;
@@ -1727,6 +1804,8 @@ $('savegif').onclick = async () => {
   gifRecording = true;
   $('savegif').disabled = true;
   const totalFrames = 24, delayMs = 125;
+  // GIF capture keeps multiple frames in memory. Bounding both dimensions prevents a
+  // narrow portrait from producing an unexpectedly tall stack of frames.
   const scale = Math.min(1, 420 / art.width, 840 / art.height);
   const gw = Math.max(1, Math.round(art.width * scale));
   const gh = Math.max(1, Math.round(art.height * scale));
@@ -1800,7 +1879,8 @@ $('record').onclick = () => {
     $('msg').textContent = 'This browser cannot record video.';
     return;
   }
-  // Some browsers advertise generic MP4 support but emit empty recordings.
+  // One browser accepted MP4 but returned an empty recording. Try VP8 first and fall back
+  // when an encoder cannot start, leaving the browser default as the last option.
   const types = ['video/webm;codecs=vp8', 'video/webm', 'video/mp4'];
   const chunks = [];
   const name = grid?.name || 'webcam';
@@ -1830,7 +1910,8 @@ $('record').onclick = () => {
   recorder.ondataavailable = e => { if (e.data && e.data.size) chunks.push(e.data); };
   recorder.onstop = () => {
     capture.getTracks().forEach(track => track.stop());
-    // A short capture can contain only an encoder header with no frames.
+    // A failed short recording produced only a 110-byte header. The size check catches
+    // that case, though a larger file is not proof of a playable stream.
     if (chunks.reduce((bytes, chunk) => bytes + chunk.size, 0) > 128) {
       const actual = activeRecorder.mimeType || chunks[0].type || 'video/webm';
       const ext = actual.includes('mp4') ? 'mp4' : 'webm';
@@ -1838,6 +1919,8 @@ $('record').onclick = () => {
     } else {
       $('msg').textContent = 'No video frames were recorded. Try a longer clip or lower Detailing.';
     }
+    // Stopping is asynchronous. A previous recording may finish after another has started,
+    // so only the current recorder can unlock the controls.
     if (recorder !== activeRecorder) return;
     recorder = null;
     $('record').textContent = 'Record video';
@@ -1849,7 +1932,8 @@ $('record').onclick = () => {
   $('cols').disabled = $('reset').disabled = true;
 };
 
-// Count completed edits, not every input event during a single slider drag.
+// Count completed changes so one slider drag cannot trigger a tip. Four edits in 15
+// seconds suggest the user might benefit from freezing motion or comparing a still.
 const seenTips = new Set();
 let recentEdits = [], tipTimeout;
 function hideEditTip() {
@@ -1864,6 +1948,8 @@ function noteEdit() {
 
   const live = !paused && sourceKind !== 'image';
   const key = live ? 'freeze-' + sourceKind : 'compare';
+  // Offer each live source its own Freeze tip and share one Compare tip across stills.
+  // Remember shown tips for this page load to avoid interrupting repeated edits.
   if (seenTips.has(key)) return;
   const now = performance.now();
   recentEdits = recentEdits.filter(time => now - time < 15000);
@@ -1899,7 +1985,8 @@ document.addEventListener('keydown', event => {
 $('record').addEventListener('click', hideEditTip);
 $('savegif').addEventListener('click', hideEditTip);
 
-// Initial setup
+// Start with a local animation so the first view has artwork without asking for camera
+// access. Loading settings first also previews the look from a shared link.
 renderPresets();
 loadSettingsFromHash();
 // Preview shared settings immediately and keep them for the first chosen source.

@@ -12,6 +12,8 @@ EDGES = "|/-\\"
 SETS = {"Classic": CHARS, "Blocks": " ░▒▓█", "Binary": " 01",
         "Detailed": " .,:;i!lI?+_-~<>tfjrxnuvczXYUJCLQ0OZmwqpdbkhao*#MW&8%B@$"}
 TINTS = {"White": (1.0, 1.0, 1.0), "Matrix": (0.0, 1.0, 0.25)}
+# The threshold ranks run from 0 to 15. Centring them at 7.5 balances light and dark
+# adjustments so a flat tone does not drift darker.
 BAYER_4X4 = (
     np.array([
         [0, 8, 2, 10],
@@ -73,7 +75,8 @@ def sharpen_gray(gray, amount):
 def floyd_steinberg(gray, n):
     """Quantize 2D luminance array to [0, n - 1] with Floyd-Steinberg dithering."""
     rows, cols = gray.shape
-    # Scalar NumPy indexing and clipping dominate this sequential loop.
+    # Each pixel depends on errors from earlier pixels. A list uses more memory but avoids
+    # calling NumPy for every scalar read and clamp in this sequential loop.
     buf = gray.tolist()
     letters = np.empty((rows, cols), dtype=np.uint8)
     scale = 255.0 / max(1, n - 1)
@@ -82,6 +85,9 @@ def floyd_steinberg(gray, n):
         next_row = buf[y + 1] if y + 1 < rows else None
         for x in range(cols):
             old = max(0.0, min(255.0, row[x]))
+            # Choose the nearest shade on the same scale used for error diffusion. Unequal
+            # selection and error thresholds used to push too much error into neighbouring
+            # cells.
             k = min(n - 1, int(old / scale + 0.5))
             letters[y, x] = k
             err = old - k * scale
@@ -131,10 +137,14 @@ def style(
         rows, cols = gray.shape
         tiled = np.tile(BAYER_4X4, (math.ceil(rows / 4), math.ceil(cols / 4)))[:rows, :cols]
         dithered = np.clip(gray + tiled * (255.0 / (n - 1)), 0.0, 255.0)
+        # Round the adjusted brightness to the nearest available shade, keeping both ends
+        # of the ramp aligned with black and white.
         letters = np.rint(dithered * ((n - 1) / 255.0)).astype(np.uint8)
     elif dither == "floyd" and n > 1:
         letters = floyd_steinberg(gray, n)
     else:
+        # Brightness is already bounded to 0 through 255. Scaling by n/256 keeps the index
+        # below n and avoids an extra integer array and clipping pass.
         letters = (gray * (n / 256.0)).astype(np.uint8)
 
     edge_mode = "overlay" if edges is True else (edges or "off")
@@ -207,7 +217,8 @@ def render(letters, colors, chars=CHARS + EDGES):
     rows, cols = letters.shape
     size = (cols * CW, rows * CH)
     mask = make_atlas(chars)[letters].transpose(0, 2, 1, 3).reshape(size[1], size[0])
-    # Expand colours in Pillow without full-frame uint16 RGB intermediates.
+    # Nearest-neighbour expansion keeps each cell a single colour. Pillow applies the glyph
+    # mask directly, avoiding a full-size 16-bit RGB array for the multiplication.
     art = Image.fromarray(colors).resize(size, Image.Resampling.NEAREST)
     return Image.composite(art, Image.new("RGB", size), Image.fromarray(mask))
 

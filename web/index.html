@@ -8,6 +8,8 @@
 <title>TermLens — Live ASCII Studio</title>
 <link rel="stylesheet" href="styles.css">
 <script defer src="app.js"></script>
+<!-- Load the guide after the studio so its controls can reuse the existing preview and
+     menu handlers. -->
 <script defer src="tour.js"></script>
 </head>
 <body>
@@ -126,6 +128,8 @@
         <span class="split-knob">⇆</span>
       </div>
       <canvas id="pip" hidden title="Original preview"></canvas>
+      <!-- Keep the tip beside the canvas so it stays visible while settings scroll and
+           never becomes part of a saved image. -->
       <aside id="edit-tip" hidden aria-label="Editing tip">
         <span role="status" id="tip-text"></span>
         <button id="tip-action"></button>
@@ -140,6 +144,8 @@
       <button id="save" disabled>PNG</button>
       <button id="copy" disabled>Copy text</button>
       <button id="record" disabled>Record video</button>
+      <!-- Use one set of export controls at every size. On phones More reveals the
+           secondary actions without adding a second toolbar row. -->
       <button id="more" aria-controls="extraexports" aria-expanded="false">More <span aria-hidden="true">&#8943;</span></button>
       <div id="extraexports">
         <button id="savetxt" disabled>.txt</button>

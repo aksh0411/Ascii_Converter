@@ -174,6 +174,8 @@ def test_make_grid_alias_returns_style_output():
     assert letters.shape == colors.shape[:2]
 
 
+# With two symbols, the fraction of filled cells measures the average tone. Test the
+# endpoints separately because a single stray dot can hide in an acceptable average.
 @pytest.mark.parametrize("dither", ["bayer", "floyd"])
 @pytest.mark.parametrize("value", [0, 64, 128, 192, 255])
 def test_dither_preserves_tone_and_endpoints(dither, value):
@@ -184,6 +186,8 @@ def test_dither_preserves_tone_and_endpoints(dither, value):
         assert np.all(letters == value // 255)
 
 
+# Compare each rendered tile with its own glyph mask and RGB value. Allow half a channel
+# step for rounding so the test catches misplaced colours without requiring truncation.
 def test_render_matches_glyph_coverage_and_cell_colours():
     rng = np.random.default_rng(42)
     chars = core.CHARS + core.EDGES

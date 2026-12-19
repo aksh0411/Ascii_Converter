@@ -54,6 +54,8 @@ async function testStudio() {
       stopDemo();
       resetTiming();
       resetQuality();
+      // Supply exact frame times to isolate the first-interval count and both directions
+      // of Auto quality from changes in machine load.
       for (let i = 0; i <= 60; i++) recordFpsSample(i * 1000 / 30, 32);
       if ($('fps').textContent !== '30 fps · 32.0 ms') throw Error('FPS interval');
       convertImage();
@@ -76,6 +78,8 @@ async function testStudio() {
     await checkDefaults(250, true);
     await page.evaluate(() => {
       for (const {id} of CHAR_MODES) {
+        // Run each ramp through all three dither settings. The split black and white
+        // fixture exposes stray dots and invisible characters at both ends of the range.
         for (const dither of ['off', 'floyd', 'bayer']) {
           applySettings({charMode: id, cols: 60, dither, customramp: 'ab', boost: 1});
           const lines = asciiText().trimEnd().split('\n');
@@ -157,6 +161,8 @@ async function testStudio() {
     assert.equal(await page.evaluate(() => currentSettings().sharpness), 1.2);
     await page.click('#reset');
     await checkDefaults(135);
+    // Allow time for encoder startup, then reopen the downloaded clip. A successful
+    // download alone can still be an unplayable header.
     await page.click('#record');
     await page.waitForTimeout(5500);
     const videoDownload = page.waitForEvent('download', {timeout: 15000});

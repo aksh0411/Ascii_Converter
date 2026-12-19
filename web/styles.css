@@ -16,6 +16,8 @@
   --shade: rgb(4 10 17 / 68%); /* Dim the workspace around a tour step */
 }
 
+/* Layout rules such as display: flex can override the browser default for hidden elements.
+   Keep empty snapshot strips and inactive controls out of the layout. */
 [hidden] {
   display: none !important;
 }
@@ -316,6 +318,8 @@ button:enabled:active,
   transform: translateY(1px);
 }
 
+/* Only the selected source gets the glacier blue fill. The same active state follows the
+   camera, file picker and demo as the user switches between them. */
 #source-group .active,
 .char-card.active,
 .seg button.active,
@@ -477,6 +481,8 @@ input:disabled {
   transform: translateX(-1px);
 }
 
+/* Extend the touch area on both sides of the divider. The line stays thin enough to
+   inspect the image while remaining easy to grab on a phone. */
 .split-handle::before {
   content: "";
   position: absolute;
@@ -497,6 +503,8 @@ input:disabled {
   user-select: none;
 }
 
+/* Constrain both dimensions and let the browser keep the camera aspect ratio. A tall feed
+   should not cover most of a small preview. */
 #pip {
   position: absolute;
   right: 10px;
@@ -852,6 +860,9 @@ input:disabled {
   }
 }
 
+/* Keep the preview and settings in separate panes. The stage reserves half the screen plus
+   toolbar space while only the settings scroll, so adjusting a filter keeps the result
+   visible. */
 @media (max-width:900px) and (orientation:portrait),
 (max-width:559px) {
   .workspace {
@@ -871,6 +882,8 @@ input:disabled {
   }
 }
 
+/* In landscape there is too little height to stack two usable panes. Put the controls
+   alongside the image and bound their width to leave room for the preview. */
 @media (min-width:560px) and (max-width:900px) and (orientation:landscape) {
   .panel {
     width: clamp(270px, 42%, 360px);
@@ -983,6 +996,8 @@ input:disabled {
   #tour-description { font-size: 13px; line-height: 1.35; margin-bottom: 10px; }
 }
 
+/* On narrow screens show only the dimensions. The shorter label leaves room for zoom,
+   compare and help without wrapping the toolbar. */
 @media (max-width:450px), (min-width:560px) and (max-width:780px) and (orientation:landscape) {
   .stage-info[data-short] { font-size: 0; }
   .stage-info[data-short]::before { content: attr(data-short); font-size: 10px; }

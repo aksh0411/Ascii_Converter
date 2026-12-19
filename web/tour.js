@@ -15,6 +15,8 @@
   let index = 0, scrollTop = 0;
   const bound = (value, max) => Math.max(0, Math.min(value, max));
 
+  // Scroll the controls inside their own panel before measuring the target. Otherwise a
+  // later step can point to a setting outside the visible area.
   function position() {
     if (!tour.open) return;
     const target = document.querySelector(steps[index][0]);
@@ -72,6 +74,8 @@
     $('tour-next').focus({preventScroll:true});
   }
 
+  // Leave fullscreen before starting the guide because fullscreen hides the settings
+  // panel. Remember its scroll position so closing the guide returns to the previous edit.
   async function startTour() {
     if (tour.open) return;
     closeExports();
@@ -97,5 +101,7 @@
   document.addEventListener('keydown', event => {
     if (event.key === '?' && !event.target.matches('input, textarea, select')) startTour();
   });
+  // Recalculate the arrow position after rotation or resizing. A step that fits beside a
+  // control in landscape may need to move above it in portrait.
   new ResizeObserver(position).observe(tour);
 })();
