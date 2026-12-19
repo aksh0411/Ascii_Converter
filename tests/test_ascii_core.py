@@ -172,3 +172,26 @@ def test_make_grid_alias_returns_style_output():
     letters, colors = core.make_grid(image, cols=20)
     assert letters.shape[1] == 20
     assert letters.shape == colors.shape[:2]
+
+
+@pytest.mark.parametrize("dither", ["bayer", "floyd"])
+@pytest.mark.parametrize("value", [0, 64, 128, 192, 255])
+def test_dither_preserves_tone_and_endpoints(dither, value):
+    small = np.full((64, 64, 3), value, dtype=np.uint8)
+    letters, _ = core.style(small, charset=" #", dither=dither)
+    assert abs(letters.mean() * 255 - value) < 4
+    if value in (0, 255):
+        assert np.all(letters == value // 255)
+
+
+def test_render_matches_glyph_coverage_and_cell_colours():
+    rng = np.random.default_rng(42)
+    chars = core.CHARS + core.EDGES
+    letters = rng.integers(len(chars), size=(5, 9), dtype=np.uint8)
+    colors = rng.integers(256, size=(5, 9, 3), dtype=np.uint8)
+    actual = np.asarray(core.render(letters, colors, chars))
+    atlas = core.make_atlas(chars)
+    for (row, col), letter in np.ndenumerate(letters):
+        y, x = row * core.CH, col * core.CW
+        expected = atlas[letter, :, :, None] * colors[row, col].astype(float) / 255
+        np.testing.assert_allclose(actual[y:y+core.CH, x:x+core.CW], expected, atol=0.51)

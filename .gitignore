@@ -4,6 +4,28 @@ venv/
 __pycache__/
 *.py[cod]
 .pytest_cache/
+.coverage
+htmlcov/
+
+# Browser test dependencies and local reports
+node_modules/
+/test-results/
+/playwright-report/
+
+# Local exports at the project root. Keep examples in assets/ trackable.
+/exports/
+/braille-art.png
+/braille-solid.png
+/*_ascii.png
+/*_ascii.txt
+/*_ascii.html
+/*_ascii.ans
+/*_ascii.webm
+/*_ascii.mp4
+/*_3s.gif
+
+# Local Vercel configuration
+.vercel/
 
 # Editor and OS files
 .vscode/

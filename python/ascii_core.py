@@ -18,7 +18,7 @@ BAYER_4X4 = (
         [12, 4, 14, 6],
         [3, 11, 1, 9],
         [15, 7, 13, 5],
-    ], dtype=np.float32) / 16.0 - 0.5
+    ], dtype=np.float32) / 16.0 - 7.5 / 16.0
 )
 
 
@@ -73,15 +73,16 @@ def sharpen_gray(gray, amount):
 def floyd_steinberg(gray, n):
     """Quantize 2D luminance array to [0, n - 1] with Floyd-Steinberg dithering."""
     rows, cols = gray.shape
-    buf = gray.astype(np.float32).copy()
+    # Scalar NumPy indexing and clipping dominate this sequential loop.
+    buf = gray.tolist()
     letters = np.empty((rows, cols), dtype=np.uint8)
     scale = 255.0 / max(1, n - 1)
     for y in range(rows):
         row = buf[y]
         next_row = buf[y + 1] if y + 1 < rows else None
         for x in range(cols):
-            old = float(np.clip(row[x], 0.0, 255.0))
-            k = min(n - 1, int(old * n // 256))
+            old = max(0.0, min(255.0, row[x]))
+            k = min(n - 1, int(old / scale + 0.5))
             letters[y, x] = k
             err = old - k * scale
             if x + 1 < cols:
@@ -130,11 +131,11 @@ def style(
         rows, cols = gray.shape
         tiled = np.tile(BAYER_4X4, (math.ceil(rows / 4), math.ceil(cols / 4)))[:rows, :cols]
         dithered = np.clip(gray + tiled * (255.0 / (n - 1)), 0.0, 255.0)
-        letters = np.minimum(n - 1, (dithered * n // 256).astype(int)).astype(np.uint8)
+        letters = np.rint(dithered * ((n - 1) / 255.0)).astype(np.uint8)
     elif dither == "floyd" and n > 1:
         letters = floyd_steinberg(gray, n)
     else:
-        letters = np.minimum(n - 1, (gray * n // 256).astype(int)).astype(np.uint8)
+        letters = (gray * (n / 256.0)).astype(np.uint8)
 
     edge_mode = "overlay" if edges is True else (edges or "off")
     if edge_mode in ("overlay", "outline") and min(gray.shape) > 2:
@@ -204,9 +205,11 @@ def make_zoom_masks(chars, font_size, mask_w, mask_h):
 def render(letters, colors, chars=CHARS + EDGES):
     """Draw the grid as a full-size picture."""
     rows, cols = letters.shape
-    mask = make_atlas(chars)[letters].transpose(0, 2, 1, 3).reshape(rows * CH, cols * CW, 1)
-    big = colors.repeat(CH, axis=0).repeat(CW, axis=1).astype(np.uint16)
-    return Image.fromarray((big * mask // 255).astype(np.uint8))
+    size = (cols * CW, rows * CH)
+    mask = make_atlas(chars)[letters].transpose(0, 2, 1, 3).reshape(size[1], size[0])
+    # Expand colours in Pillow without full-frame uint16 RGB intermediates.
+    art = Image.fromarray(colors).resize(size, Image.Resampling.NEAREST)
+    return Image.composite(art, Image.new("RGB", size), Image.fromarray(mask))
 
 
 def render_view(letters, colors, zoom, x, y, width, height, chars=CHARS + EDGES):

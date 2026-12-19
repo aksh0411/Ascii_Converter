@@ -2,23 +2,15 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<!-- Mobile browser toolbar matches --bg in styles.css. -->
+<meta name="theme-color" content="#101b26">
 <title>TermLens — Live ASCII Studio</title>
 <link rel="stylesheet" href="styles.css">
 <script defer src="app.js"></script>
+<script defer src="tour.js"></script>
 </head>
-<body class="bg-black">
-<header class="topbar">
-  <div class="brand">
-    <pre class="ascii-logo" aria-label="TermLens"> _____                 _
-|_   _|__ _ _ _ __   | |   ___ _ _  ___
-  | |/ -_) '_| '  \  | |__/ -_) ' \(_-&lt;
-  |_|\___|_| |_|_|_| |____\___|_||_/__/</pre>
-    <p class="tagline">Runs locally in your browser · nothing is uploaded</p>
-  </div>
-  <div class="looks-strip" id="looks" role="group" aria-label="One-click looks"></div>
-</header>
-
+<body>
 <div class="workspace">
   <aside class="panel" id="panel">
     <section class="group" id="source-group">
@@ -27,8 +19,8 @@
         <span class="meta" id="fps" aria-live="polite"></span>
       </div>
       <div class="row">
-        <button id="cam" class="primary">Use camera</button>
-        <label class="btn"><span id="openlabel">Open photo/video</span><input id="file" type="file" accept="image/*,video/*"></label>
+        <button id="cam">Use camera</button>
+        <label id="file-source" class="btn"><span id="openlabel">Open photo/video</span><input id="file" type="file" accept="image/*,video/*"></label>
         <button id="demobtn" type="button">Demo</button>
       </div>
       <div class="row">
@@ -50,34 +42,23 @@
     </section>
 
     <section class="group" id="colour-group">
-      <div class="group-head"><h2>Colour &amp; Background</h2></div>
+      <div class="group-head"><h2>Colour</h2></div>
       <div class="seg" id="colourmodes" role="group" aria-label="Colour mode">
         <button type="button" data-mode="one">One colour</button>
         <button type="button" data-mode="full" class="active">Full colour</button>
         <button type="button" data-mode="ansi16">16 colours</button>
         <button type="button" data-mode="gray4">4-shade</button>
       </div>
-      <div class="colour-row">
-        <div class="swatches" id="swatches" aria-label="One-colour swatches"></div>
-        <label class="wide">Background
-          <select id="bgmode" autocomplete="off">
-            <option value="black">Pure black</option>
-            <option value="dark">Dark terminal</option>
-            <option value="paper">Paper</option>
-          </select>
-        </label>
-      </div>
+      <div class="swatches" id="swatches" aria-label="One-colour swatches"></div>
     </section>
 
     <section class="group" id="detail-group">
       <div class="group-head"><h2>Detail &amp; Quality</h2></div>
       <div class="detail-grid">
-        <label class="wide" id="width-wrap">Width <output id="colsv"></output><input id="cols" autocomplete="off" type="range" min="60" max="300" step="5" value="120"></label>
+        <label class="wide" id="width-wrap">Detailing <output id="colsv"></output><input id="cols" autocomplete="off" type="range" min="60" max="300" step="5" value="135"></label>
         <label class="wide" id="boost-wrap">Brightness <output id="boostv"></output><input id="boost" autocomplete="off" type="range" min="0.5" max="2.5" step="0.1" value="1.4"></label>
         <label class="wide" id="contrast-wrap">Contrast <output id="contrastv"></output><input id="contrast" autocomplete="off" type="range" min="0.5" max="2" step="0.1" value="1"></label>
-        <label class="wide" id="gamma-wrap">Gamma <output id="gammav"></output><input id="gamma" autocomplete="off" type="range" min="0.5" max="2.2" step="0.05" value="1.2"></label>
         <label class="wide" id="sharp-wrap">Sharpness <output id="sharpv"></output><input id="sharpness" autocomplete="off" type="range" min="0" max="2" step="0.1" value="0"></label>
-        <label class="wide" id="edgesens-wrap">Edge sens <output id="edgesensv"></output><input id="edgesens" autocomplete="off" type="range" min="1" max="10" step="1" value="6"></label>
         <label class="wide" id="dither-wrap">Dithering
           <select id="dither" autocomplete="off">
             <option value="off">Off</option>
@@ -85,13 +66,13 @@
             <option value="floyd">Floyd–Steinberg (photo)</option>
           </select>
         </label>
-        <label class="wide" id="edges-wrap">Edges
-          <select id="edges" autocomplete="off">
-            <option value="off">Off</option>
-            <option value="overlay">Overlay</option>
-            <option value="outline">Outline (sketch)</option>
-          </select>
-        </label>
+        <div class="wide" id="edges-wrap">
+          <span>Edges</span>
+          <div class="seg-inline" id="edgetoggle" role="group" aria-label="Edges">
+            <button type="button" data-edges="off" class="active">Off</button>
+            <button type="button" data-edges="on">On</button>
+          </div>
+        </div>
       </div>
     </section>
 
@@ -103,9 +84,8 @@
         <label><input id="invert" autocomplete="off" type="checkbox"> Invert</label>
         <label><input id="glow" autocomplete="off" type="checkbox"> Glow</label>
         <label><input id="scanlines" autocomplete="off" type="checkbox"> Scanlines</label>
-        <label><input id="autoq" autocomplete="off" type="checkbox" checked> Auto quality</label>
+        <label><input id="autoq" autocomplete="off" type="checkbox"> Auto quality</label>
         <label><input id="showpip" autocomplete="off" type="checkbox" checked> Camera PiP</label>
-        <label><input id="bgremove" autocomplete="off" type="checkbox"> Remove background</label>
       </div>
     </section>
 
@@ -121,15 +101,21 @@
 
   <main id="stage">
     <div class="stage-bar">
-      <span class="stage-info" id="gridinfo">Demo · ready</span>
+      <span class="stage-info" id="gridinfo">Ready</span>
       <div class="stage-actions">
         <button id="zout" aria-label="Zoom out">−</button>
         <output id="zoom">100%</output>
         <button id="zin" aria-label="Zoom in">+</button>
         <button id="fit">Fit</button>
-        <button id="compare" disabled>Split compare</button>
-        <button id="full">Fullscreen</button>
-        <button id="tourbtn" type="button" title="Take the guided tour" aria-label="Take the guided tour">?</button>
+        <button id="compare" disabled aria-pressed="false" title="Split compare">
+          <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 2v20M9 5H3v14h6m6-14h6v14h-6M15 9l4 3-4 3M9 9l-4 3 4 3"/></svg>
+          <span>Split compare</span>
+        </button>
+        <button id="full" title="Fullscreen">
+          <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 9V3h6m6 0h6v6m0 6v6h-6m-6 0H3v-6"/></svg>
+          <span>Fullscreen</span>
+        </button>
+        <button id="help" title="Show guided tour (?)" aria-label="Show guided tour" aria-haspopup="dialog">?</button>
       </div>
     </div>
 
@@ -140,52 +126,46 @@
         <span class="split-knob">⇆</span>
       </div>
       <canvas id="pip" hidden title="Original preview"></canvas>
-      <div class="welcome-card" id="welcome">
-        <p class="welcome-title">Live colour ASCII — right in your browser</p>
-        <p class="welcome-sub">Try your webcam, drop a photo/video, or take a quick 11-step tour.</p>
-        <div class="welcome-actions">
-          <button id="welcome-cam" type="button" class="primary">Use camera</button>
-          <button id="welcome-file" type="button">Open photo/video</button>
-          <button id="welcome-tour" type="button">Take the tour</button>
-        </div>
-      </div>
-      <p id="msg" role="status"></p>
+      <aside id="edit-tip" hidden aria-label="Editing tip">
+        <span role="status" id="tip-text"></span>
+        <button id="tip-action"></button>
+        <button id="tip-close" aria-label="Dismiss tip">&#215;</button>
+      </aside>
+      <p id="msg" role="status">Open or drop an image, or start the webcam.</p>
     </div>
 
-    <div class="snap-strip" id="snapstrip" hidden></div>
+    <div class="snap-strip" id="snapstrip" hidden aria-label="Snapshots"></div>
 
     <div class="export-bar" id="exportbar" role="group" aria-label="Save and share">
       <button id="save" disabled>PNG</button>
       <button id="copy" disabled>Copy text</button>
-      <button id="savetxt" disabled>.txt</button>
-      <button id="savehtml" disabled>.html</button>
-      <button id="saveansi" disabled>ANSI</button>
       <button id="record" disabled>Record video</button>
-      <button id="savegif" disabled>Looping GIF · 3s</button>
-      <button id="sharelink">Copy link to settings</button>
-      <button id="reset" class="danger">Reset</button>
+      <button id="more" aria-controls="extraexports" aria-expanded="false">More <span aria-hidden="true">&#8943;</span></button>
+      <div id="extraexports">
+        <button id="savetxt" disabled>.txt</button>
+        <button id="savehtml" disabled>.html</button>
+        <button id="saveansi" disabled>ANSI</button>
+        <button id="savegif" disabled>Looping GIF · 3s</button>
+        <button id="sharelink">Copy link to settings</button>
+        <button id="reset" class="danger">Reset</button>
+      </div>
     </div>
   </main>
 </div>
-
-<div class="tour-layer" id="tourlayer" hidden role="dialog" aria-modal="true" aria-labelledby="tourtitle">
-  <div class="tour-spot" id="tourspot"></div>
-  <svg class="tour-svg" id="toursvg" aria-hidden="true">
-    <path id="tourpath" fill="none" stroke="#2dd4bf" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"></path>
-  </svg>
-  <div class="tour-note" id="tournote">
-    <div class="tour-head">
-      <strong id="tourtitle"></strong>
-      <span id="tourstep"></span>
+<dialog id="tour" aria-labelledby="tour-title" aria-describedby="tour-description">
+  <div id="tour-focus" aria-hidden="true"></div>
+  <section id="tour-card">
+    <div aria-live="polite" aria-atomic="true">
+      <div id="tour-progress"></div>
+      <h2 id="tour-title"></h2>
+      <p id="tour-description"></p>
     </div>
-    <p id="tourbody"></p>
-    <p class="tour-delta" id="tourdelta"></p>
     <div class="tour-actions">
-      <button id="tourback" type="button">Back</button>
-      <button id="tourskip" type="button">Skip</button>
-      <button id="tournext" type="button" class="primary">Next</button>
+      <button id="tour-skip">Skip</button>
+      <button id="tour-back">Back</button>
+      <button id="tour-next" autofocus>Next</button>
     </div>
-  </div>
-</div>
+  </section>
+</dialog>
 </body>
 </html>

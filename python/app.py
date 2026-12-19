@@ -34,6 +34,7 @@ class App:
         self.paused = False
         self.writer = None       # video being recorded
         self.pause_start = None
+        self.source_kind = "idle"
         self.name = "webcam"     # used for saved file names
         self.camera_index = 0
         self.mirror_camera = True
@@ -63,18 +64,18 @@ class App:
         self.status.pack(side="left", padx=8)
         panel = tk.Frame(root)
         panel.pack(fill="x")
-        self.cols = self.slider(panel, "Width", 60, 300, 5, 120, resize=True)
+        self.cols = self.slider(panel, "Width", 60, 300, 5, 150, resize=True)
         self.brightness = self.slider(panel, "Brightness", 0.5, 2.5, 0.1, 1.4)
-        self.contrast = self.slider(panel, "Contrast", 0.5, 2.0, 0.1, 1.0)
+        self.contrast = self.slider(panel, "Contrast", 0.5, 2.0, 0.1, 1.1)
         self.gamma = self.slider(panel, "Gamma", 0.5, 2.2, 0.05, 1.2)
-        self.sharpness = self.slider(panel, "Sharpness", 0.0, 2.0, 0.1, 0.0)
+        self.sharpness = self.slider(panel, "Sharpness", 0.0, 2.0, 0.1, 0.5)
         panel2 = tk.Frame(root)
         panel2.pack(fill="x", pady=(0, 4))
         self.charset = tk.StringVar(value="Classic")
         self.tint = tk.StringVar(value="Original")
         self.dither = tk.StringVar(value="Off")
         self.edges_mode = tk.StringVar(value="Off")
-        self.auto = tk.BooleanVar(value=False)
+        self.auto = tk.BooleanVar(value=True)
         tk.OptionMenu(panel2, self.charset, *core.SETS,
                       command=lambda _: self.schedule(False)).pack(side="left", padx=4)
         tk.OptionMenu(panel2, self.tint, "Original", "White", "Matrix",
@@ -122,6 +123,8 @@ class App:
         self.stop_camera()
         self.smooth_bounds = None
         self.fitted = True
+        self.source_kind = "image"
+        self.apply_source_defaults()
         self.name = Path(path).stem
         self.convert(image)
 
@@ -134,15 +137,22 @@ class App:
         scale.pack(side="left", padx=4)
         return scale
 
-    def reset(self):
-        for scale in (self.cols, self.brightness, self.contrast, self.gamma, self.sharpness, self.edge_sens):
+    def apply_source_defaults(self):
+        photo = self.source_kind == "image"
+        if self.writer is None:
+            self.cols.set({"image": 250, "camera": 135}.get(self.source_kind, self.cols.default))
+        self.sharpness.set(0.7 if photo else self.sharpness.default)
+        for scale in (self.brightness, self.contrast, self.gamma, self.edge_sens):
             scale.set(scale.default)
         self.charset.set("Classic")
-        self.auto.set(False)
+        self.auto.set(True)
         self.edges_mode.set("Off")
-        self.dither.set("Off")
+        self.dither.set("Floyd-Steinberg" if photo else "Off")
         self.tint.set("Original")
         self.smooth_bounds = None
+
+    def reset(self):
+        self.apply_source_defaults()
         self.schedule(True)
 
     def schedule(self, resize):
@@ -165,8 +175,9 @@ class App:
         low, high = core.percentile_bounds(gray)
         if self.camera is not None and not self.paused and self.smooth_bounds is not None:
             prev_low, prev_high = self.smooth_bounds
-            low = prev_low * 0.8 + low * 0.2
-            high = prev_high * 0.8 + high * 0.2
+            if max(abs(low - prev_low), abs(high - prev_high)) < 64:
+                low = prev_low * 0.8 + low * 0.2
+                high = prev_high * 0.8 + high * 0.2
         self.smooth_bounds = (low, high)
         return self.smooth_bounds
 
@@ -312,7 +323,7 @@ class App:
         except OSError as error:
             messagebox.showerror("Could not save", str(error))
 
-    def toggle_camera(self):
+    def toggle_camera(self, switching=False):
         if self.camera:
             self.stop_camera()
             return
@@ -327,6 +338,9 @@ class App:
             messagebox.showerror("Webcam", "Could not open the webcam. Check camera access and close apps using it.")
             return
         self.camera = camera
+        self.source_kind = "camera"
+        if not switching:
+            self.apply_source_defaults()
         self.smooth_bounds = None
         self.cam_button.config(text="Stop webcam")
         self.freeze_button.config(state="normal")
@@ -338,6 +352,7 @@ class App:
     def next_frame(self):
         if not self.camera:
             return
+        started = time.monotonic()
         ok, frame = self.camera.read()
         if not ok:
             self.stop_camera()
@@ -345,7 +360,10 @@ class App:
         rgb = frame[:, ::-1, ::-1].copy() if self.mirror_camera else frame[:, :, ::-1].copy()
         self.convert(Image.fromarray(rgb))
         self.record_frame()
-        self.job = self.root.after(15, self.next_frame)
+        # Include capture and conversion in the 30 Hz preview budget.
+        elapsed = time.monotonic() - started
+        delay = max(1, round((1 / 30 - elapsed) * 1000))
+        self.job = self.root.after(delay, self.next_frame)
 
     def toggle_record(self):
         if self.writer:
@@ -438,7 +456,7 @@ class App:
         self.mirror_camera = self.camera_index == 0
         self.switch_button.config(text="Use camera 0" if self.camera_index == 1 else "Use camera 1")
         if was_running:
-            self.toggle_camera()
+            self.toggle_camera(switching=True)
 
     def close(self):
         self.stop_camera()
